@@ -96,7 +96,7 @@ test("oauth callback: declining deep-links back with oauth_fail and burns state"
     res
   );
   assert.equal(res.code, 302);
-  assert.equal(res.headers.Location, "https://t.me/tandem_test_bot?start=oauth_fail_github");
+  assert.equal(res.headers.Location, "https://t.me/tandem_test_bot?start=oauth_fail_github_declined");
   assert.equal(await store.consumeOAuthState("decline-nonce"), null, "declined state must be burned");
   assert.equal(await store.getConnection(7, "github"), undefined, "declining must save nothing");
 });
@@ -108,7 +108,7 @@ test("oauth callback: github_app failure is labelled github in the payload", asy
   const handler = (await import("../pages/api/oauth/callback.js")).default;
   const res = mockRes();
   await handler({ method: "GET", query: { state: "app-nonce", error: "access_denied" } }, res);
-  assert.equal(res.headers.Location, "https://t.me/tandem_test_bot?start=oauth_fail_github");
+  assert.equal(res.headers.Location, "https://t.me/tandem_test_bot?start=oauth_fail_github_declined");
 });
 
 test("oauth callback: expired link deep-links back; unknown bot falls back to a page", async () => {
@@ -118,7 +118,7 @@ test("oauth callback: expired link deep-links back; unknown bot falls back to a 
   const expired = mockRes();
   await handler({ method: "GET", query: { provider: "vercel", state: "gone" } }, expired);
   assert.equal(expired.code, 302);
-  assert.equal(expired.headers.Location, "https://t.me/tandem_test_bot?start=oauth_fail_vercel");
+  assert.equal(expired.headers.Location, "https://t.me/tandem_test_bot?start=oauth_fail_vercel_expired");
 
   storage._resetStorageForTests(); // bot username unknown now
   const page = mockRes();
