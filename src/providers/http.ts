@@ -14,6 +14,20 @@ export class ProviderError extends Error {
   }
 }
 
+/**
+ * Strip anything token-shaped from provider error text / log tails before
+ * it reaches chat or logs. Provider messages sometimes echo credentials
+ * back; Tandem never does.
+ */
+export function redactSecrets(text: string): string {
+  return String(text ?? "")
+    .replace(/(ghp_|gho_|ghu_|ghs_|ghr_|github_pat_)[A-Za-z0-9_]+/g, "$1…")
+    .replace(/\bBearer\s+[A-Za-z0-9._~+/=-]+/gi, "Bearer …")
+    .replace(/\b(sk-[A-Za-z0-9_-]{8,}|glpat-[A-Za-z0-9_-]+|xox[baprs]-[A-Za-z0-9-]+|AKIA[0-9A-Z]{16})\b/g, "…")
+    .replace(/([?&](?:token|access_token|api_key|key|secret|password|signature)=)[^&\s"']+/gi, "$1…")
+    .replace(/\b\d{6,}:[A-Za-z0-9_-]{30,}\b/g, "…"); // Telegram bot tokens
+}
+
 interface FetchOpts {
   method?: string;
   body?: unknown;
@@ -23,6 +37,8 @@ interface FetchOpts {
   timeoutMs?: number;
   /** When true, return the raw Response instead of parsed JSON. */
   raw?: boolean;
+  /** "manual" to inspect redirects (e.g. signed-URL log downloads). */
+  redirect?: "follow" | "manual";
 }
 
 const ALLOWED_HOSTS = new Set([
@@ -31,7 +47,7 @@ const ALLOWED_HOSTS = new Set([
 ]);
 
 export async function pfetch(url: string, token: string | null, opts: FetchOpts = {}): Promise<any> {
-  const { method = "GET", body, form, headers = {}, timeoutMs = 20000, raw = false } = opts;
+  const { method = "GET", body, form, headers = {}, timeoutMs = 20000, raw = false, redirect = "follow" } = opts;
   // Tokens only ever go to known provider hosts over HTTPS.
   const parsedUrl = new URL(url);
   if (parsedUrl.protocol !== "https:" || !ALLOWED_HOSTS.has(parsedUrl.hostname))
@@ -41,6 +57,7 @@ export async function pfetch(url: string, token: string | null, opts: FetchOpts 
   try {
     res = await fetch(url, {
       method,
+      redirect,
       signal: AbortSignal.timeout(timeoutMs),
       headers: {
         Accept: "application/json",
@@ -58,7 +75,7 @@ export async function pfetch(url: string, token: string | null, opts: FetchOpts 
             : undefined,
     });
   } catch (err) {
-    throw new ProviderError(`Network error talking to the provider: ${(err as Error).message}`);
+    throw new ProviderError(`Network error talking to the provider: ${redactSecrets((err as Error).message)}`);
   }
   // One bounded retry for idempotent reads on transient statuses.
   if (method === "GET" && attempt === 0 && [429, 502, 503].includes(res.status)) {
@@ -85,8 +102,8 @@ export async function pfetch(url: string, token: string | null, opts: FetchOpts 
 }
 
 export function mapError(status: number, data: any, url: string): ProviderError {
-  const apiMsg = String(
-    data?.message || data?.error?.message || data?.errors?.[0]?.message || data?.error || ""
+  const apiMsg = redactSecrets(
+    String(data?.message || data?.error?.message || data?.errors?.[0]?.message || data?.error || "")
   ).slice(0, 300);
   const provider = new URL(url).hostname;
   switch (status) {

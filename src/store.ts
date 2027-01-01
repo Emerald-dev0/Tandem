@@ -25,13 +25,36 @@ export type AuthType = "pat" | "oauth" | "app_install";
 
 export interface StoredConnection {
   provider: string;
+  /** Stable per-account id within user+provider. Legacy rows get one derived. */
+  accountId: string;
+  /** Display label, usually the provider identity. Never a token. */
+  label: string;
   /** Who the token belongs to — e.g. "@octocat". */
   identity?: string;
   connectedAt: string;
+  lastUsedAt?: string;
   authType: AuthType;
+  /** Vercel team scope bound to THIS account, never global. */
+  teamId?: string;
+  teamSlug?: string;
   /** AES-256-GCM payload (JSON for app_install: {installationId, userTokenEnc?}). */
   tokenEnc: string;
 }
+
+export interface ConnectionInfo {
+  provider: string;
+  accountId: string;
+  label: string;
+  identity?: string;
+  connectedAt: string;
+  lastUsedAt?: string;
+  authType: AuthType;
+  teamId?: string;
+  teamSlug?: string;
+  active: boolean;
+}
+
+export type SaveConnectionMode = "add" | "replace" | "upsert-identity";
 
 export interface PendingState {
   kind: string; // e.g. "token:github"
@@ -146,11 +169,84 @@ export async function listUserIds(): Promise<number[]> {
   return keys.map((k) => Number(k.slice("tandem:user:".length))).filter((n) => Number.isFinite(n));
 }
 
-// ── Connections ─────────────────────────────────────────────────────
+// ── Connections (multi-account) ─────────────────────────────────────
+//
+// Storage v2 per user: { [provider]: { accounts: StoredConnection[],
+// activeAccountId } }. Legacy v1 rows ({ [provider]: StoredConnection })
+// are read as a single account and rewritten as v2 on next save, so an
+// existing connection keeps working with no re-connect and no data loss.
+// Tokens are encrypted with AAD user:provider:accountId; legacy AAD
+// (user:provider, then none) still decrypts.
 
-async function readConns(userId: number): Promise<Record<string, StoredConnection>> {
+interface ProviderAccounts {
+  accounts: StoredConnection[];
+  activeAccountId?: string;
+}
+
+export function accountIdFor(provider: string, identity?: string): string {
+  const norm = (identity ?? "").trim().toLowerCase().replace(/^@/, "");
+  if (!norm) return `acct_${sha256Hex(`${provider}:${Date.now()}:${Math.random()}`).slice(0, 12)}`;
+  return `acct_${sha256Hex(`${provider}:${norm}`).slice(0, 12)}`;
+}
+
+function normalizeConn(provider: string, raw: Partial<StoredConnection>): StoredConnection {
+  const identity = raw.identity;
+  const accountId = raw.accountId || accountIdFor(provider, identity);
+  return {
+    provider,
+    accountId,
+    label: raw.label || identity || provider,
+    identity,
+    connectedAt: raw.connectedAt || new Date().toISOString(),
+    lastUsedAt: raw.lastUsedAt,
+    authType: raw.authType || "pat",
+    teamId: raw.teamId,
+    teamSlug: raw.teamSlug,
+    tokenEnc: raw.tokenEnc || "",
+  };
+}
+
+async function readConns(userId: number): Promise<Record<string, ProviderAccounts>> {
   const raw = await getStorage().get(connsKey(userId));
-  return raw ? (JSON.parse(raw) as Record<string, StoredConnection>) : {};
+  if (!raw) return {};
+  const parsed = JSON.parse(raw) as Record<string, unknown>;
+  const out: Record<string, ProviderAccounts> = {};
+  for (const [provider, value] of Object.entries(parsed)) {
+    if (value && typeof value === "object" && Array.isArray((value as ProviderAccounts).accounts)) {
+      const v = value as ProviderAccounts;
+      const accounts = v.accounts.map((a) => normalizeConn(provider, a));
+      out[provider] = {
+        accounts,
+        activeAccountId: accounts.some((a) => a.accountId === v.activeAccountId)
+          ? v.activeAccountId
+          : accounts[0]?.accountId,
+      };
+    } else if (value && typeof value === "object") {
+      const account = normalizeConn(provider, value as Partial<StoredConnection>);
+      out[provider] = { accounts: [account], activeAccountId: account.accountId };
+    }
+  }
+  return out;
+}
+
+async function writeConns(userId: number, conns: Record<string, ProviderAccounts>): Promise<void> {
+  await getStorage().set(connsKey(userId), JSON.stringify(conns));
+  const user = await getUser(userId);
+  if (user) {
+    user.connectedProviders = Object.entries(conns)
+      .filter(([, v]) => v.accounts.length > 0)
+      .map(([provider]) => provider);
+    await getStorage().set(userKey(userId), JSON.stringify(user));
+  }
+}
+
+function pickAccount(
+  entry: ProviderAccounts | undefined,
+  accountId?: string
+): StoredConnection | undefined {
+  if (!entry || entry.accounts.length === 0) return undefined;
+  if (accountId) return entry.accounts.find((a) => a.accountId === accountId);
+  return entry.accounts.find((a) => a.accountId === entry.activeAccountId) ?? entry.accounts[0];
 }
 
 export async function saveConnection(
@@ -158,64 +254,142 @@ export async function saveConnection(
   provider: string,
   token: string,
   identity?: string,
-  authType: AuthType = "pat"
-): Promise<void> {
-  const kv = getStorage();
+  authType: AuthType = "pat",
+  opts: { mode?: SaveConnectionMode; accountId?: string; label?: string; teamId?: string; teamSlug?: string } = {}
+): Promise<ConnectionInfo> {
   const conns = await readConns(userId);
-  conns[provider] = {
-    provider,
-    identity,
-    connectedAt: new Date().toISOString(),
-    authType,
-    tokenEnc: encrypt(token.trim(), `${userId}:${provider}`),
-  };
-  await kv.set(connsKey(userId), JSON.stringify(conns));
+  const entry = conns[provider] ?? { accounts: [] };
+  const mode = opts.mode ?? "upsert-identity";
+  const derivedId = accountIdFor(provider, identity);
 
-  const user = await getUser(userId);
-  if (user && !user.connectedProviders.includes(provider)) {
-    user.connectedProviders.push(provider);
-    await kv.set(userKey(userId), JSON.stringify(user));
+  let target: StoredConnection | undefined;
+  if (mode === "replace") {
+    target = pickAccount(entry, opts.accountId);
+  } else if (mode === "upsert-identity") {
+    target =
+      entry.accounts.find((a) => a.accountId === (opts.accountId ?? derivedId)) ??
+      (identity
+        ? entry.accounts.find(
+            (a) => (a.identity ?? "").toLowerCase().replace(/^@/, "") === identity.toLowerCase().replace(/^@/, "")
+          )
+        : undefined);
+  } else if (opts.accountId) {
+    // add with an explicit slot: only that slot may be overwritten.
+    target = entry.accounts.find((a) => a.accountId === opts.accountId);
   }
+
+  const accountId = target?.accountId ?? opts.accountId ?? derivedId;
+  const now = new Date().toISOString();
+  const account: StoredConnection = {
+    provider,
+    accountId,
+    label: opts.label || identity || target?.label || provider,
+    identity: identity ?? target?.identity,
+    connectedAt: target?.connectedAt ?? now,
+    lastUsedAt: now,
+    authType,
+    teamId: opts.teamId ?? target?.teamId,
+    teamSlug: opts.teamSlug ?? target?.teamSlug,
+    tokenEnc: encrypt(token.trim(), `${userId}:${provider}:${accountId}`),
+  };
+  entry.accounts = [...entry.accounts.filter((a) => a.accountId !== accountId), account];
+  entry.activeAccountId = accountId;
+  conns[provider] = entry;
+  await writeConns(userId, conns);
+  return { ...account, tokenEnc: undefined as never, active: true } as unknown as ConnectionInfo;
 }
 
 export async function getConnection(
   userId: number,
-  provider: string
-): Promise<{ identity?: string; connectedAt: string; authType: AuthType; token: string } | undefined> {
-  const conn = (await readConns(userId))[provider];
+  provider: string,
+  accountId?: string
+): Promise<
+  | (ConnectionInfo & { token: string })
+  | undefined
+> {
+  const conns = await readConns(userId);
+  const conn = pickAccount(conns[provider], accountId);
   if (!conn) return undefined;
   let token: string;
   try {
-    token = decrypt(conn.tokenEnc, `${userId}:${provider}`);
+    token = decrypt(conn.tokenEnc, `${userId}:${provider}:${conn.accountId}`);
   } catch {
-    token = decrypt(conn.tokenEnc); // legacy rows written before AAD binding
+    try {
+      token = decrypt(conn.tokenEnc, `${userId}:${provider}`); // v1 AAD
+    } catch {
+      token = decrypt(conn.tokenEnc); // pre-AAD rows
+    }
   }
-  return { identity: conn.identity, connectedAt: conn.connectedAt, authType: conn.authType, token };
+  const { tokenEnc: _drop, ...info } = conn;
+  return { ...info, active: conns[provider].activeAccountId === conn.accountId, token };
 }
 
-/** List connections WITHOUT tokens — safe to display. */
-export async function listConnections(
-  userId: number
-): Promise<{ provider: string; identity?: string; connectedAt: string; authType: AuthType }[]> {
-  return Object.values(await readConns(userId)).map(({ provider, identity, connectedAt, authType }) => ({
-    provider,
-    identity,
-    connectedAt,
-    authType,
-  }));
-}
-
-export async function removeConnection(userId: number, provider: string): Promise<void> {
-  const kv = getStorage();
+/** List every account WITHOUT tokens — safe to display. */
+export async function listConnections(userId: number, provider?: string): Promise<ConnectionInfo[]> {
   const conns = await readConns(userId);
-  delete conns[provider];
-  await kv.set(connsKey(userId), JSON.stringify(conns));
-
-  const user = await getUser(userId);
-  if (user) {
-    user.connectedProviders = user.connectedProviders.filter((p) => p !== provider);
-    await kv.set(userKey(userId), JSON.stringify(user));
+  const out: ConnectionInfo[] = [];
+  for (const [prov, entry] of Object.entries(conns)) {
+    if (provider && prov !== provider) continue;
+    for (const account of entry.accounts) {
+      const { tokenEnc: _drop, ...info } = account;
+      out.push({ ...info, active: entry.activeAccountId === account.accountId });
+    }
   }
+  return out;
+}
+
+export async function setActiveAccount(
+  userId: number,
+  provider: string,
+  accountId: string
+): Promise<ConnectionInfo | undefined> {
+  const conns = await readConns(userId);
+  const entry = conns[provider];
+  const account = entry?.accounts.find((a) => a.accountId === accountId);
+  if (!entry || !account) return undefined;
+  entry.activeAccountId = accountId;
+  account.lastUsedAt = new Date().toISOString();
+  await writeConns(userId, conns);
+  const { tokenEnc: _drop, ...info } = account;
+  return { ...info, active: true };
+}
+
+export async function updateConnectionMeta(
+  userId: number,
+  provider: string,
+  accountId: string | undefined,
+  patch: { label?: string; teamId?: string; teamSlug?: string }
+): Promise<ConnectionInfo | undefined> {
+  const conns = await readConns(userId);
+  const entry = conns[provider];
+  const account = pickAccount(entry, accountId);
+  if (!entry || !account) return undefined;
+  if (patch.label) account.label = patch.label;
+  if (patch.teamId !== undefined) account.teamId = patch.teamId || undefined;
+  if (patch.teamSlug !== undefined) account.teamSlug = patch.teamSlug || undefined;
+  await writeConns(userId, conns);
+  const { tokenEnc: _drop, ...info } = account;
+  return { ...info, active: entry.activeAccountId === account.accountId };
+}
+
+/** Remove ONE account (active by default). Other accounts are untouched. */
+export async function removeConnection(
+  userId: number,
+  provider: string,
+  accountId?: string
+): Promise<ConnectionInfo | undefined> {
+  const conns = await readConns(userId);
+  const entry = conns[provider];
+  const target = pickAccount(entry, accountId);
+  if (!entry || !target) return undefined;
+  entry.accounts = entry.accounts.filter((a) => a.accountId !== target.accountId);
+  if (entry.activeAccountId === target.accountId) {
+    entry.activeAccountId = entry.accounts[0]?.accountId;
+  }
+  if (entry.accounts.length === 0) delete conns[provider];
+  await writeConns(userId, conns);
+  const { tokenEnc: _drop, ...info } = target;
+  return { ...info, active: false };
 }
 
 // ── Conversation state (survives cold starts) ───────────────────────
@@ -242,33 +416,46 @@ export async function clearPending(userId: number): Promise<void> {
 
 // ── OAuth state (single-use, TTL-bounded) ───────────────────────────
 
-export async function saveOAuthState(nonce: string, userId: number, provider: string): Promise<void> {
+export interface OAuthState {
+  userId: number;
+  provider: string;
+  /** add = new account slot, replace = overwrite accountId only. */
+  mode?: SaveConnectionMode;
+  accountId?: string;
+}
+
+export async function saveOAuthState(
+  nonce: string,
+  userId: number,
+  provider: string,
+  opts: { mode?: SaveConnectionMode; accountId?: string } = {}
+): Promise<void> {
   await getStorage().set(
     oauthStateKey(nonce),
-    JSON.stringify({ userId, provider, createdAt: new Date().toISOString() })
+    JSON.stringify({ userId, provider, mode: opts.mode, accountId: opts.accountId, createdAt: new Date().toISOString() })
   );
 }
 
-function parseOAuthState(raw: string | null): { userId: number; provider: string } | null {
+function parseOAuthState(raw: string | null): OAuthState | null {
   if (!raw) return null;
   try {
-    const parsed = JSON.parse(raw) as { userId: number; provider: string; createdAt: string };
+    const parsed = JSON.parse(raw) as OAuthState & { createdAt: string };
     if (Date.now() - new Date(parsed.createdAt).getTime() > OAUTH_STATE_TTL_MS) return null;
     if (!Number.isFinite(parsed.userId) || !parsed.provider) return null;
-    return { userId: parsed.userId, provider: parsed.provider };
+    return { userId: parsed.userId, provider: parsed.provider, mode: parsed.mode, accountId: parsed.accountId };
   } catch {
     return null;
   }
 }
 
 /** Look without consuming (OAuth start step). Never extends the TTL. */
-export async function peekOAuthState(nonce: string): Promise<{ userId: number; provider: string } | null> {
+export async function peekOAuthState(nonce: string): Promise<OAuthState | null> {
   return parseOAuthState(await getStorage().get(oauthStateKey(nonce)));
 }
 
 export async function consumeOAuthState(
   nonce: string
-): Promise<{ userId: number; provider: string } | null> {
+): Promise<OAuthState | null> {
   // Atomic get+delete: concurrent callbacks cannot both spend one state.
   return parseOAuthState(await getStorage().consume(oauthStateKey(nonce)));
 }
@@ -424,6 +611,10 @@ export interface StoredConfirmation {
   ownerId: number;
   chatId: number;
   expiresAt: number;
+  /** Account the action was confirmed against; execution must re-check it. */
+  provider?: string;
+  accountId?: string;
+  accountLabel?: string;
 }
 
 const confirmKey = (id: string) => `tandem:confirm:${id}`;

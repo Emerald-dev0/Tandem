@@ -17,20 +17,35 @@ import {
   type Task,
   type TaskStep,
 } from "./store.js";
-import { checkLimit } from "./ratelimit.js";
+import { checkLimit, checkDestructiveLimit } from "./ratelimit.js";
 import { providerEnabled } from "./config.js";
 import { randomHex } from "./vault.js";
-import { escapeHtml } from "./commands/shared.js";
+import { escapeHtml, redactSecrets, logAccountActivity } from "./commands/shared.js";
 import * as gh from "./providers/github.js";
 import * as vc from "./providers/vercel.js";
 import * as cf from "./providers/cloudflare.js";
 import type { AuthType } from "./store.js";
 
+export interface WorkflowConnection {
+  authType: AuthType;
+  token: string;
+  identity?: string;
+  accountId?: string;
+  label?: string;
+  teamId?: string;
+  teamSlug?: string;
+}
+
 export interface WorkflowCtx {
   userId: number;
   args: string[];
-  /** Connection (authType + decrypted secret) or null when not connected. */
-  conn(provider: string): Promise<{ authType: AuthType; token: string; identity?: string } | null>;
+  /**
+   * Connection (authType + decrypted secret) or null when not connected.
+   * No accountId = the active account; an accountId targets that account.
+   */
+  conn(provider: string, accountId?: string): Promise<WorkflowConnection | null>;
+  /** Accounts this run was confirmed against, by provider. */
+  accounts?: Record<string, { accountId: string; label: string }>;
   /** Free-form progress line for the live status message. */
   note(line: string): void;
   /**
@@ -254,19 +269,22 @@ export const WORKFLOWS: Workflow[] = [
           const conns = await listConnections(ctx.userId);
           if (!conns.length) return "no providers connected yet";
           const results: string[] = [];
+          // Every account is checked with its OWN token, labelled, with
+          // the active one marked — never the active token repeatedly.
           for (const c of conns) {
-            const full = await ctx.conn(c.provider);
+            const full = await ctx.conn(c.provider, c.accountId);
+            const name = `${c.provider}/${c.label}${c.active ? " (active)" : ""}`;
             if (!full) {
-              results.push(`${c.provider}: ?`);
+              results.push(`${name}: ?`);
               continue;
             }
             const check: import("./providers/index.js").ValidationResult = await validateToken(c.provider, full.token, {
               allowAppInstall: full.authType === "app_install",
             }).catch(
-              (e: Error) => ({ ok: false, error: e.message })
+              (e: Error) => ({ ok: false, error: redactSecrets(e.message) })
             );
             results.push(
-              `${c.provider}: ${check.ok ? `ok (${check.identity ?? "verified"})${check.warning ? ` — warning: ${check.warning}` : ""}` : `FAILED — ${check.error}`}`
+              `${name}: ${check.ok ? `ok (${check.identity ?? "verified"})${check.warning ? ` — warning: ${redactSecrets(check.warning)}` : ""}` : `FAILED — ${redactSecrets(check.error ?? "unknown")}`}`
             );
           }
           return results.join("; ");
@@ -295,8 +313,8 @@ export const WORKFLOWS: Workflow[] = [
             description: "Created by Tandem 🤖",
           });
           state(ctx).repoFullName = repo.fullName;
-          created(ctx, `GitHub repo ${repo.fullName}`);
-          return `repo ${repo.fullName} (${repo.private ? "private" : "public"})`;
+          created(ctx, `GitHub repo ${repo.fullName} (account ${c.label ?? "active"})`);
+          return `repo ${repo.fullName} (${repo.private ? "private" : "public"}, account ${c.label ?? "active"})`;
         },
       },
       {
@@ -306,9 +324,9 @@ export const WORKFLOWS: Workflow[] = [
           const [name] = ctx.args;
           const c = await requireConn(ctx, "vercel");
           const repoFull = state(ctx).repoFullName ?? name;
-          const p = await vc.createProject(c.token, name, repoFull, vc.vercelScopeFromIdentity(c.identity));
-          created(ctx, `Vercel project ${p.name}`);
-          return `project ${p.name} linked to ${repoFull}`;
+          const p = await vc.createProject(c.token, name, repoFull, vc.vercelScopeFromAccount(c));
+          created(ctx, `Vercel project ${p.name} (account ${c.label ?? "active"})`);
+          return `project ${p.name} linked to ${repoFull} (account ${c.label ?? "active"})`;
         },
       },
       {
@@ -317,9 +335,9 @@ export const WORKFLOWS: Workflow[] = [
         run: async (ctx) => {
           const [name] = ctx.args;
           const c = await requireConn(ctx, "vercel");
-          const d = await vc.deploy(c.token, name, "main", vc.vercelScopeFromIdentity(c.identity));
-          created(ctx, `Vercel deployment ${d.id}`);
-          return `deployment ${d.id} → https://${d.url} (${d.state})`;
+          const d = await vc.deploy(c.token, name, "main", vc.vercelScopeFromAccount(c));
+          created(ctx, `Vercel deployment ${d.id} (account ${c.label ?? "active"})`);
+          return `deployment ${d.id} → https://${d.url} (${d.state}, account ${c.label ?? "active"})`;
         },
       },
     ],
@@ -341,8 +359,8 @@ export const WORKFLOWS: Workflow[] = [
           const c = await requireConn(ctx, "github");
           const repo = await gh.createRepo(c as gh.GithubConn, name, { isPrivate: true, autoInit: true });
           state(ctx).repoFullName = repo.fullName;
-          created(ctx, `GitHub repo ${repo.fullName}`);
-          return `repo ${repo.fullName}`;
+          created(ctx, `GitHub repo ${repo.fullName} (account ${c.label ?? "active"})`);
+          return `repo ${repo.fullName} (account ${c.label ?? "active"})`;
         },
       },
       {
@@ -351,12 +369,12 @@ export const WORKFLOWS: Workflow[] = [
         run: async (ctx) => {
           const [name, domain] = ctx.args;
           const c = await requireConn(ctx, "vercel");
-          const p = await vc.createProject(c.token, name, state(ctx).repoFullName ?? name, vc.vercelScopeFromIdentity(c.identity));
-          created(ctx, `Vercel project ${p.name}`);
-          await vc.addDomain(c.token, name, domain, vc.vercelScopeFromIdentity(c.identity));
-          created(ctx, `Vercel domain ${domain} on project ${name}`);
-          const d = await vc.deploy(c.token, name, "main", vc.vercelScopeFromIdentity(c.identity));
-          created(ctx, `Vercel deployment ${d.id}`);
+          const p = await vc.createProject(c.token, name, state(ctx).repoFullName ?? name, vc.vercelScopeFromAccount(c));
+          created(ctx, `Vercel project ${p.name} (account ${c.label ?? "active"})`);
+          await vc.addDomain(c.token, name, domain, vc.vercelScopeFromAccount(c));
+          created(ctx, `Vercel domain ${domain} on project ${name} (account ${c.label ?? "active"})`);
+          const d = await vc.deploy(c.token, name, "main", vc.vercelScopeFromAccount(c));
+          created(ctx, `Vercel deployment ${d.id} (account ${c.label ?? "active"})`);
           return `deploying → https://${d.url} (domain ${domain} attached)`;
         },
       },
@@ -376,7 +394,7 @@ export const WORKFLOWS: Workflow[] = [
           const record = apex
             ? await cf.addDns(c.token, zone, "A", domain, "76.76.21.21", false)
             : await cf.addDns(c.token, zone, "CNAME", domain, "cname.vercel-dns.com", false);
-          created(ctx, `Cloudflare DNS ${record.type} ${record.name} → ${record.content}`);
+          created(ctx, `Cloudflare DNS ${record.type} ${record.name} → ${record.content} (account ${c.label ?? "active"})`);
           return `DNS ${record.type} ${record.name} → ${record.content} (DNS-only)`;
         },
       },
@@ -469,6 +487,21 @@ function orphanNote(ctx: WorkflowCtx): string {
     : " Nothing was created.";
 }
 
+
+/** Audit a finished run: workflow, outcome, account labels. No tokens. */
+async function auditWorkflow(wf: Workflow, ctx: WorkflowCtx, task: Task): Promise<void> {
+  const accounts = Object.entries(ctx.accounts ?? {})
+    .map(([provider, a]) => `${provider}/${a.label}`)
+    .join(", ");
+  await logAccountActivity(
+    ctx.userId,
+    wf.requires[0] ?? null,
+    wf.requires[0] ? ctx.accounts?.[wf.requires[0]]?.label : undefined,
+    `workflow.${wf.id}`,
+    `${task.status}${accounts ? ` · accounts: ${accounts}` : ""}`
+  ).catch(() => {});
+}
+
 /**
  * Run a workflow. Returns the finished task. `onProgress` fires after each
  * step so the caller can edit a live status message.
@@ -494,7 +527,12 @@ export async function runWorkflow(
   ctx.created = [];
 
   if (!opts.skipRateLimit) {
-    const limit = checkLimit(ctx.userId, wf.mutating ? "destructive" : "providerCalls");
+    // Mutating runs bucket per user + provider + confirmed account
+    // (first required provider); read-only runs keep the global bucket.
+    const first = wf.requires[0];
+    const limit = wf.mutating
+      ? checkDestructiveLimit(ctx.userId, first, first ? ctx.accounts?.[first]?.accountId : undefined)
+      : checkLimit(ctx.userId, "providerCalls");
     if (!limit.ok) throw new Error(`Slow down a little — try again in ${limit.retryAfterSec}s.`);
   }
 
@@ -525,6 +563,7 @@ export async function runWorkflow(
       task.status = "partial";
       task.updatedAt = new Date().toISOString();
       await saveTask(ctx.userId, task);
+      await auditWorkflow(wf, ctx, task);
       await onProgress?.(task);
       return task;
     }
@@ -559,7 +598,7 @@ export async function runWorkflow(
       record.status = "done";
     } catch (err) {
       record.status = "failed";
-      record.detail = `${(err as Error).message}${wf.mutating ? orphanNote(ctx) : ""}`;
+      record.detail = `${redactSecrets((err as Error).message)}${wf.mutating ? orphanNote(ctx) : ""}`;
       // Later steps never ran; say so instead of leaving them pending.
       for (let j = i + 1; j < task.steps.length; j++) {
         if (task.steps[j].status === "pending") {
@@ -570,6 +609,7 @@ export async function runWorkflow(
       task.status = "failed";
       task.updatedAt = new Date().toISOString();
       await saveTask(ctx.userId, task);
+      await auditWorkflow(wf, ctx, task);
       await onProgress?.(task);
       return task;
     }
@@ -579,6 +619,7 @@ export async function runWorkflow(
   }
 
   task.status = skippedAny ? "partial" : "done";
+  await auditWorkflow(wf, ctx, task);
   if (skippedAny && wf.mutating && (ctx.created?.length ?? 0) > 0) {
     const last = [...task.steps].reverse().find((s) => s.status === "skipped");
     if (last) last.detail = `${last.detail ?? ""}${orphanNote(ctx)}`;

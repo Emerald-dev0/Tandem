@@ -57,7 +57,7 @@ test("oauth state is hashed at rest, peek does not consume, consume is single-us
   assert.equal(keys.length, 1);
   assert.ok(!keys[0].includes("nonce-abc"), "raw nonce must not be the storage key");
   const peeked = await store.peekOAuthState("nonce-abc");
-  assert.deepEqual(peeked, { userId: 7, provider: "github" });
+  assert.equal(peeked.userId, 7); assert.equal(peeked.provider, "github");
   const [a, b] = await Promise.all([store.consumeOAuthState("nonce-abc"), store.consumeOAuthState("nonce-abc")]);
   assert.equal([a, b].filter(Boolean).length, 1, "exactly one concurrent consume wins");
   assert.equal(await store.consumeOAuthState("nonce-abc"), null);

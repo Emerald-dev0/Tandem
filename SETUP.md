@@ -89,9 +89,19 @@ You should see:
 
 GitHub and Vercel features are live once you connect them with /connect.
 Cloudflare and Render are built but off by default. Setting
-ENABLE_CLOUDFLARE=true / ENABLE_RENDER=true registers their real command
-handlers and connect flows; until then they stay hidden or answer
-"coming soon".
+ENABLE_CLOUDFLARE=true / ENABLE_RENDER=true (then redeploying) registers
+their real command handlers and connect flows; until then they stay
+hidden or answer that the provider is switched off on this deployment.
+Enabling a flag does not connect any account: each user still connects
+their own account(s) in the bot, and no provider credential goes in
+environment variables.
+
+**Multiple accounts:** `/connect <provider>` adds one account; run it
+again and log in as a different account (or paste that account's token)
+to add another. `/connections` lists every account per provider with
+the active one marked - tap an account to switch, disconnect removes
+only that account. Commands and confirmation prompts always name the
+active account they will run against.
 
 > **Keep the terminal running** while you test. Press `Ctrl+C` to stop the bot.
 > In polling mode the bot must be running to receive messages.
@@ -295,15 +305,20 @@ Variables, then **Redeploy**. Never share this key in chat.
 
 Done. Now `/connect github` (or vercel) works: paste a
 provider token, Tandem verifies it against the provider's API, encrypts it
-(AES-256-GCM) and stores it. `/connections` lists what's connected,
-`/disconnect` removes it.
+(AES-256-GCM, bound to your user + provider + account) and stores it.
+`/connections` lists every connected account and which is active;
+`/disconnect` removes one account, the rest stay. Reconnecting the same
+account updates its token in place instead of duplicating it.
 
 ---
 
 ## Step 6: Try it
 
 Say "create a private repo called my-app" in Telegram, then
-"deploy my-app to vercel" (production deploys ask you to confirm first).
+"deploy my-app to vercel" (production deploys ask you to confirm first,
+naming the account). "preview deploy my-app" asks for a preview deploy
+instead. Plain English is deterministic phrase matching, not an LLM:
+exact phrasings run, near misses get a suggested phrasing.
 
 ---
 
@@ -348,18 +363,27 @@ credentials. Work through this list when you wake up:
 
 ### D. Cloudflare (3 min, only with ENABLE_CLOUDFLARE=true)
 
+Set `ENABLE_CLOUDFLARE=true` in the deployment environment and redeploy
+first; without it the handlers and connect flow are not registered.
+
 1. dash.cloudflare.com → **My Profile → API Tokens → OAuth Apps → Create**.
 2. Redirect URL: `https://<your-domain>/api/oauth/callback`
 3. Scopes: `user:read`, `zone:read`, `zone:write`.
 4. → `OAUTH_CLOUDFLARE_CLIENT_ID` / `OAUTH_CLOUDFLARE_CLIENT_SECRET`.
-   (Fallback: create a scoped API token with the same permissions and paste it in the bot.)
+   (Fallback: create a scoped API token with the same permissions and paste it in the bot.
+   Cache purge and Workers need token permissions covering those features;
+   grant the minimum that covers what you actually use.)
 
 ### E. Render (1 min, only with ENABLE_RENDER=true)
 
+Set `ENABLE_RENDER=true` in the deployment environment and redeploy
+first; without it the handlers and connect flow are not registered.
 Render has no OAuth here. Create an API key at
 dashboard.render.com, **Account Settings, API Keys**, then paste it into
 the bot with `/connect render`. There is no `RENDER_API_KEY` environment
-variable; the key is stored encrypted per user like other tokens.
+variable; the key is stored encrypted per user and per account like
+other tokens. Render keys are full-access for that account (services,
+scale, suspend), so connect only accounts you mean Tandem to operate.
 
 ### F. Hardening (required in production, not optional)
 
