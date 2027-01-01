@@ -305,7 +305,13 @@ const RULES: Rule[] = [
     build: () => ({ command: "status", args: [], confidence: "exact", echo: "show system status" }),
   },
   {
-    re: /^(?:connect|link|auth(?:enticate)?)\s+(github|vercel|cloudflare|render)\s*$/i,
+    // Greetings are deterministic: no LLM spend, no generic assistant
+    // small talk. Home screen does the talking.
+    re: /^(?:hey+|hi+|hello+|yo|sup|good\s+(?:morning|afternoon|evening)|how\s+far|what'?s\s+up)[!.?\s]*$/i,
+    build: () => ({ command: "home", args: [], confidence: "exact", echo: "show your Tandem home" }),
+  },
+  {
+    re: /^(?:(?:can|could|shall)\s+(?:we|i|you)\s+|please\s+|let'?s\s+|i\s+(?:want|need|would\s+like)\s+to\s+)?(?:connect|link|auth(?:enticate)?|add)\s+(?:my\s+|another\s+|a\s+second\s+|a\s+new\s+)?(github|vercel|cloudflare|render)(?:\s+account)?[!.?\s]*$/i,
     build: (m) => {
       const provider = m[1].toLowerCase();
       if (provider === "cloudflare" || provider === "render") {
