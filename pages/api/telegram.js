@@ -61,7 +61,14 @@ async function ensureReady() {
 
 async function readRaw(req) {
   if (req.body != null) {
-    const body = Buffer.isBuffer(req.body) ? req.body.toString("utf8") : String(req.body);
+    // Next.js may hand us an already-parsed object if bodyParser ever
+    // runs; String(object) is "[object Object]", which then fails
+    // JSON.parse and every real Telegram update gets a 400.
+    const body = Buffer.isBuffer(req.body)
+      ? req.body.toString("utf8")
+      : typeof req.body === "string"
+        ? req.body
+        : JSON.stringify(req.body);
     if (body.length > MAX_BODY_BYTES) throw Object.assign(new Error("too large"), { status: 413 });
     return body;
   }
@@ -73,7 +80,7 @@ async function readRaw(req) {
   return raw;
 }
 
-export const config = { maxDuration: 60 };
+export const config = { maxDuration: 60, api: { bodyParser: false } };
 
 export default async function handler(req, res) {
   if (req.method === "GET") {
