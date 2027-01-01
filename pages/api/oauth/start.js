@@ -6,7 +6,7 @@
  * to the bot itself (t.me/<botusername>) when the username is known.
  */
 
-import { buildAuthorizeUrl, storageProvider } from "../../../dist/oauth.js";
+import { buildAuthorizeUrl, storageProvider, oauthBinding } from "../../../dist/oauth.js";
 import { peekOAuthState, getBotUsername } from "../../../dist/store.js";
 import { providerEnabled } from "../../../dist/config.js";
 
@@ -23,9 +23,18 @@ export default async function handler(req, res) {
     }
 
     // Peek only: start must not consume the state or extend its TTL.
-    // The provider is bound to the state record, not the query string.
+    // The provider AND the account binding (add vs replace <accountId>)
+    // live in the state record the bot minted, never in the query string:
+    // editing this link cannot redirect the connect onto another account.
+    // A malformed binding (e.g. replace with no accountId) fails here
+    // instead of reaching the provider consent screen.
     const existing = await peekOAuthState(state);
-    if (!existing || existing.provider !== provider || !providerEnabled(storageProvider(provider))) {
+    if (
+      !existing ||
+      existing.provider !== provider ||
+      !oauthBinding(existing) ||
+      !providerEnabled(storageProvider(provider))
+    ) {
       return res
         .status(400)
         .send(html("This connect link expired or was already used. Send /connect again in Telegram.", await botUsername()));

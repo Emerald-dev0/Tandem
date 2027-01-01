@@ -176,3 +176,35 @@ export function connectOptions(): { provider: OAuthProvider; label: string; kind
 export function storageProvider(provider: OAuthProvider): string {
   return provider === "github_app" ? "github" : provider;
 }
+
+export type ConnectMode = "add" | "replace" | "upsert-identity";
+
+/**
+ * The account binding carried by an OAuth state record. The bot binds the
+ * mode (and, for replace, the exact accountId) when it mints the connect
+ * link, so the callback can only ever write the slot the user picked —
+ * query-string values never decide this.
+ *
+ * Returns null for a malformed binding (replace without an accountId, or
+ * an unknown mode): the caller must fail the connect rather than guess a
+ * slot. A state with no mode at all predates multi-account links and
+ * keeps the old upsert-by-identity behaviour.
+ */
+export function oauthBinding(
+  state: { mode?: string; accountId?: string } | null | undefined
+): { mode: ConnectMode; accountId?: string } | null {
+  if (!state) return null;
+  const accountId = state.accountId ? String(state.accountId) : undefined;
+  switch (state.mode) {
+    case undefined:
+    case "":
+      return { mode: "upsert-identity", accountId };
+    case "add":
+    case "upsert-identity":
+      return { mode: state.mode, accountId };
+    case "replace":
+      return accountId ? { mode: "replace", accountId } : null;
+    default:
+      return null;
+  }
+}

@@ -3,14 +3,18 @@
  * (GitHub App installs arrive as ?installation_id=...&setup_action=install&state=...)
  *
  * Exchange code for a token, validate against the provider, encrypt into
- * the vault, then deep-link the user back to the bot. Failures (including
- * the user declining at the provider) deep-link back too, with an
+ * the vault, then deep-link the user back to the bot. The consumed state
+ * carries the account binding the user chose in Telegram (add a new
+ * account, or replace one exact accountId); the save honours only that
+ * binding, so this endpoint cannot overwrite a different account.
+ * Failures (including the user declining at the provider) deep-link
+ * back too, with an
  * oauth_fail_<provider> start payload, so the bot can offer a retry.
  * When the bot username is not known, a plain HTML page is the fallback.
  */
 
-import { exchangeCode, storageProvider } from "../../../dist/oauth.js";
-import { consumeOAuthState, saveConnection, getBotUsername, logActivity, clearPending } from "../../../dist/store.js";
+import { exchangeCode, storageProvider, oauthBinding } from "../../../dist/oauth.js";
+import { consumeOAuthState, saveConnection, listConnections, getBotUsername, logActivity, clearPending } from "../../../dist/store.js";
 import { providerEnabled } from "../../../dist/config.js";
 import { validateToken } from "../../../dist/providers/index.js";
 
@@ -53,6 +57,25 @@ export default async function handler(req, res) {
       return fail(res, providerRaw, "this link could not be identified. Send /connect and try again.", session);
     }
 
+    // Account binding from the state record: add a new account, or
+    // replace exactly the accountId the user picked in Telegram. A
+    // malformed binding fails closed; nothing is saved to a guessed slot.
+    const binding = oauthBinding(session);
+    if (!binding) {
+      return fail(res, providerRaw, "this connect link was incomplete. Send /connect and choose add or replace again.", session);
+    }
+    if (binding.mode === "replace") {
+      const accounts = await listConnections(session.userId, storageProvider(providerRaw));
+      if (!accounts.some((a) => a.accountId === binding.accountId)) {
+        return fail(
+          res,
+          providerRaw,
+          "the account you were replacing is no longer connected, so nothing was saved. Send /connect and choose again.",
+          session
+        );
+      }
+    }
+
     const exchanged = await exchangeCode(providerRaw, { code, installationId });
     const check = exchanged.identity
       ? { ok: true, identity: exchanged.identity }
@@ -61,16 +84,25 @@ export default async function handler(req, res) {
       return fail(res, providerRaw, "the provider rejected the connection. Send /connect to try again.", session);
     }
 
-    await saveConnection(
+    const saved = await saveConnection(
       session.userId,
       storageProvider(providerRaw),
       exchanged.token,
       check.identity,
-      exchanged.authType
+      exchanged.authType,
+      { mode: binding.mode, accountId: binding.accountId }
     );
     // Logged once, here, where the connection is actually saved. The bot's
-    // connected_<provider> start handler must not log it again.
-    await logActivity(session.userId, storageProvider(providerRaw), "connected", check.identity ?? undefined);
+    // connected_<provider> start handler must not log it again. Detail is
+    // provider + account label only, never the token.
+    const accountLabel = String(saved?.label || check.identity || providerLabel(providerRaw))
+      .replace(/\s*\[(?:team:[^\]]+|personal)\]\s*$/i, "");
+    await logActivity(
+      session.userId,
+      storageProvider(providerRaw),
+      "connected",
+      `${storageProvider(providerRaw)}:${accountLabel}`
+    );
     await clearPending(session.userId).catch(() => {});
 
     const botUser = await botUsername();
@@ -81,7 +113,7 @@ export default async function handler(req, res) {
       });
       return res.end();
     }
-    return res.status(200).send(successHtml(label, check.identity, botUser));
+    return res.status(200).send(successHtml(label, accountLabel, botUser));
   } catch (err) {
     console.error("oauth callback error:", err?.name ?? "error");
     return fail(res, providerRaw, "connection failed. Send /connect in Telegram to try again.", session);

@@ -2,28 +2,28 @@
  * Vercel provider — projects, deployments, env vars, domains, events.
  * API: https://vercel.com/docs/rest-api
  *
- * Team scope is per-user: the chosen team is encoded in the stored
- * connection identity (see encodeVercelIdentity) and passed to every call
- * as a VercelScope. Calls without a scope fall back to the instance-wide
- * VERCEL_TEAM_ID env var (legacy behaviour for workflows / bot intake).
+ * Team scope is per connected account: the chosen team lives on the
+ * account record (teamId/teamSlug in the multi-account store) and is
+ * passed to every call as a VercelScope. There is NO instance-wide team
+ * fallback — a scope without a team means that account's personal scope,
+ * so accounts can never bleed into each other's teams.
  */
 
-import { pfetch, ProviderError } from "./http.js";
+import { pfetch, ProviderError, redactSecrets, mapError } from "./http.js";
 import type { ValidationResult } from "./index.js";
 
 const API = "https://api.vercel.com";
 
 /**
- * teamId: string = that team, null = personal account (explicitly no team),
- * undefined/absent = fall back to VERCEL_TEAM_ID env, else personal.
+ * teamId: string = that team, null/absent = the account's personal scope.
+ * Callers build this from the active account's stored teamId.
  */
 export interface VercelScope {
   teamId?: string | null;
 }
 
 function resolveTeamId(scope?: VercelScope): string | null {
-  if (scope && "teamId" in scope) return scope.teamId ?? null;
-  return process.env.VERCEL_TEAM_ID || null;
+  return scope?.teamId ?? null;
 }
 
 function teamSep(base: string, scope?: VercelScope): string {
@@ -32,16 +32,22 @@ function teamSep(base: string, scope?: VercelScope): string {
   return `${base}${base.includes("?") ? "&" : "?"}teamId=${encodeURIComponent(teamId)}`;
 }
 
-/** Legacy helper kept for existing callers: env team as a query string. */
+/**
+ * Legacy helper kept for existing callers. There is no global team any
+ * more, so this is always empty; new code passes a VercelScope built
+ * from the active account's teamId.
+ */
 export function teamQuery(): string {
-  return process.env.VERCEL_TEAM_ID ? `?teamId=${encodeURIComponent(process.env.VERCEL_TEAM_ID)}` : "";
+  return "";
 }
 
-// ── Per-user team, encoded in the connection identity ──────────────
-// StoredConnection has no team field, so the identity string carries it:
+// ── Legacy team-in-identity encoding ───────────────────────────────
+// Older connections encoded the team in the identity string:
 //   "@daniel [team:team_abc123]"  or  "@daniel [team:personal]"
-// No suffix = never chosen: env fallback applies. The suffix is visible in
-// /connections, which is honest about which scope commands will use.
+// The multi-account store now keeps teamId/teamSlug on the account
+// record. These helpers remain so legacy rows can be read (and migrated
+// onto the account record by /vercel-team) and older callers keep
+// compiling; new code must not write the suffix.
 
 const TEAM_SUFFIX = /\s*\[team:([^\]]*)\]\s*$/;
 
@@ -65,10 +71,24 @@ export function parseVercelIdentity(identity?: string): {
   };
 }
 
-/** Scope for a stored connection identity, ready to pass to provider calls. */
+/**
+ * Scope from a legacy identity suffix. Prefer the account record's
+ * teamId; this only covers rows written before per-account teams.
+ */
 export function vercelScopeFromIdentity(identity?: string): VercelScope {
   const { teamId } = parseVercelIdentity(identity);
   return teamId === undefined ? {} : { teamId };
+}
+
+/** Scope for a connected account: its stored team, else personal. */
+export function vercelScopeFromAccount(account?: {
+  teamId?: string;
+  identity?: string;
+}): VercelScope {
+  if (account?.teamId) return { teamId: account.teamId };
+  // Legacy row: team only in the identity suffix. Honour it until
+  // /vercel-team migrates it onto the account record.
+  return vercelScopeFromIdentity(account?.identity);
 }
 
 export async function validateVercel(token: string): Promise<ValidationResult> {
@@ -151,12 +171,19 @@ export interface DeploySummary {
   createdAt?: number;
 }
 
-/** Create a production deployment from the project's connected git repo. */
+export type DeployTarget = "production" | "preview";
+
+/**
+ * Create a deployment from the project's connected git repo.
+ * Preview = no target in the API body (Vercel's preview semantics);
+ * it never touches the production alias.
+ */
 export async function deploy(
   token: string,
   project: string,
   ref = "main",
-  scope?: VercelScope
+  scope?: VercelScope,
+  target: DeployTarget = "production"
 ): Promise<DeploySummary> {
   const p = await pfetch(teamSep(`${API}/v9/projects/${encodeURIComponent(project)}`, scope), token);
   const repoId = p.link?.repoId;
@@ -173,12 +200,12 @@ export async function deploy(
     body: {
       name: p.name,
       project: p.id,
-      target: "production",
+      ...(target === "production" ? { target: "production" } : {}),
       gitSource: { type: "github", repoId, repo: repoName, ref },
       meta: { action: "tandem-deploy" },
     },
   });
-  return { id: d.id, url: d.url, state: d.readyState ?? "QUEUED", target: "production", createdAt: d.createdAt };
+  return { id: d.id, url: d.url, state: d.readyState ?? "QUEUED", target: d.target ?? target, createdAt: d.createdAt };
 }
 
 /** Roll back / promote an existing deployment. */
@@ -269,12 +296,26 @@ export async function removeEnv(token: string, project: string, envId: string, s
   return { removed: envId };
 }
 
-export async function listDomains(token: string, project: string, scope?: VercelScope) {
+export interface ProjectDomainSummary {
+  name: string;
+  verified: boolean;
+  primary: boolean;
+  redirect?: string;
+  gitBranch?: string;
+}
+
+export async function listDomains(
+  token: string,
+  project: string,
+  scope?: VercelScope
+): Promise<ProjectDomainSummary[]> {
   const data = await pfetch(teamSep(`${API}/v9/projects/${encodeURIComponent(project)}/domains`, scope), token);
   return (data.domains ?? []).map((d: any) => ({
     name: d.name,
     verified: d.verified,
     primary: d.primary ?? false,
+    redirect: d.redirect ?? undefined,
+    gitBranch: d.gitBranch ?? undefined,
   }));
 }
 
@@ -339,4 +380,240 @@ export async function updateEnv(token: string, project: string, envId: string, v
     { method: "PATCH", body: { value } }
   );
   return { id: data.id ?? envId, key: data.key };
+}
+
+// ── Settings, protection, aliases, domain status, logs, rollback ───
+
+export interface ProjectSettings {
+  id: string;
+  name: string;
+  framework?: string;
+  rootDirectory?: string;
+  buildCommand?: string;
+  devCommand?: string;
+  installCommand?: string;
+  outputDirectory?: string;
+  nodeVersion?: string;
+  serverlessFunctionRegion?: string;
+  gitRepo?: string;
+  gitBranch?: string;
+  /** Deployment protection as reported by the project record. */
+  protection: {
+    sso: string; // e.g. "all" | "preview" | "off" | "unknown"
+    password: boolean | "unknown";
+    trustedIps: boolean | "unknown";
+  };
+}
+
+function protectionOf(p: any): ProjectSettings["protection"] {
+  const sso = p?.ssoProtection;
+  return {
+    sso:
+      sso && typeof sso === "object"
+        ? String(sso.deploymentType ?? "on")
+        : sso === null
+          ? "off"
+          : "unknown",
+    password:
+      p?.passwordProtection && typeof p.passwordProtection === "object"
+        ? true
+        : p?.passwordProtection === null
+          ? false
+          : "unknown",
+    trustedIps:
+      p?.trustedIps && typeof p.trustedIps === "object"
+        ? true
+        : p?.trustedIps === null
+          ? false
+          : "unknown",
+  };
+}
+
+/** Read-only project settings + deployment-protection status. */
+export async function getProjectSettings(
+  token: string,
+  idOrName: string,
+  scope?: VercelScope
+): Promise<ProjectSettings> {
+  const p = await pfetch(teamSep(`${API}/v9/projects/${encodeURIComponent(idOrName)}`, scope), token);
+  return {
+    id: p.id,
+    name: p.name,
+    framework: p.framework ?? undefined,
+    rootDirectory: p.rootDirectory ?? undefined,
+    buildCommand: p.buildCommand ?? undefined,
+    devCommand: p.devCommand ?? undefined,
+    installCommand: p.installCommand ?? undefined,
+    outputDirectory: p.outputDirectory ?? undefined,
+    nodeVersion: p.nodeVersion ?? undefined,
+    serverlessFunctionRegion: p.serverlessFunctionRegion ?? undefined,
+    gitRepo: p.link?.repo ?? undefined,
+    gitBranch: p.link?.productionBranch ?? undefined,
+    protection: protectionOf(p),
+  };
+}
+
+export interface DomainStatus {
+  name: string;
+  verified: boolean;
+  primary?: boolean;
+  redirect?: string;
+  gitBranch?: string;
+  /** DNS records Vercel wants added to verify ownership, when pending. */
+  verification: { type: string; domain: string; value: string; reason?: string }[];
+}
+
+/** Verification status for one project domain, incl. pending DNS proof. */
+export async function getDomainStatus(
+  token: string,
+  project: string,
+  domain: string,
+  scope?: VercelScope
+): Promise<DomainStatus> {
+  const d = await pfetch(
+    teamSep(
+      `${API}/v9/projects/${encodeURIComponent(project)}/domains/${encodeURIComponent(domain)}`,
+      scope
+    ),
+    token
+  );
+  return {
+    name: d.name,
+    verified: Boolean(d.verified),
+    primary: d.primary ?? undefined,
+    redirect: d.redirect ?? undefined,
+    gitBranch: d.gitBranch ?? undefined,
+    verification: (Array.isArray(d.verification) ? d.verification : []).map((v: any) => ({
+      type: String(v.type ?? "TXT"),
+      domain: String(v.domain ?? ""),
+      value: String(v.value ?? ""),
+      reason: v.reason ? String(v.reason) : undefined,
+    })),
+  };
+}
+
+/** Ask Vercel to re-check domain verification now. */
+export async function verifyDomain(
+  token: string,
+  project: string,
+  domain: string,
+  scope?: VercelScope
+): Promise<DomainStatus> {
+  await pfetch(
+    teamSep(
+      `${API}/v9/projects/${encodeURIComponent(project)}/domains/${encodeURIComponent(domain)}/verify`,
+      scope
+    ),
+    token,
+    { method: "POST", body: {} }
+  );
+  return getDomainStatus(token, project, domain, scope);
+}
+
+export interface AliasSummary {
+  alias: string;
+  deploymentId?: string;
+  projectId?: string;
+  createdAt?: number;
+}
+
+/** Aliases for a project (or the whole scope when no project given). */
+export async function listAliases(
+  token: string,
+  project?: string,
+  scope?: VercelScope,
+  limit = 50
+): Promise<AliasSummary[]> {
+  let url = `${API}/v4/aliases?limit=${limit}`;
+  if (project) {
+    const p = await pfetch(teamSep(`${API}/v9/projects/${encodeURIComponent(project)}`, scope), token);
+    url += `&projectId=${encodeURIComponent(p.id)}`;
+  }
+  const data = await pfetch(teamSep(url, scope), token);
+  const rows = Array.isArray(data) ? data : (data.aliases ?? []);
+  return rows.map((a: any) => ({
+    alias: a.alias,
+    deploymentId: a.deploymentId ?? a.deployment?.id ?? undefined,
+    projectId: a.projectId ?? undefined,
+    createdAt: a.created ?? a.createdAt ?? undefined,
+  }));
+}
+
+export interface RuntimeLogLine {
+  timestamp?: number;
+  level?: string;
+  source?: string;
+  message: string;
+}
+
+/**
+ * Runtime logs for a deployment. The endpoint answers a JSON array on
+ * most plans; some responses are newline-delimited JSON. Throws
+ * ProviderError (404/403) when the plan/token can't read them — callers
+ * fall back to build events and label them honestly.
+ */
+export async function deploymentRuntimeLogs(
+  token: string,
+  deploymentId: string,
+  scope?: VercelScope,
+  limit = 50
+): Promise<RuntimeLogLine[]> {
+  const res = await pfetch(
+    teamSep(
+      `${API}/v1/deployments/${encodeURIComponent(deploymentId)}/runtime-logs?limit=${limit}`,
+      scope
+    ),
+    token,
+    { raw: true }
+  );
+  const text = (await res.text()).slice(0, 500_000);
+  if (!res.ok) {
+    let data: any = {};
+    try {
+      data = JSON.parse(text);
+    } catch {
+      data = { message: text.slice(0, 200) };
+    }
+    throw mapError(res.status, data, `${API}/v1/deployments/runtime-logs`);
+  }
+  const toLine = (row: any): RuntimeLogLine => ({
+    timestamp: row?.timestamp ?? row?.created ?? undefined,
+    level: row?.level ?? undefined,
+    source: row?.source ?? undefined,
+    message: redactSecrets(String(row?.message ?? row?.text ?? "")).slice(0, 300),
+  });
+  try {
+    const data = JSON.parse(text);
+    const rows = Array.isArray(data) ? data : (data.logs ?? data.events ?? []);
+    return rows.map(toLine).filter((l: RuntimeLogLine) => l.message);
+  } catch {
+    // NDJSON fallback.
+    return text
+      .split("\n")
+      .filter(Boolean)
+      .map((line: string): RuntimeLogLine => {
+        try {
+          return toLine(JSON.parse(line));
+        } catch {
+          return { message: redactSecrets(line).slice(0, 300) };
+        }
+      })
+      .filter((l: RuntimeLogLine) => l.message);
+  }
+}
+
+/**
+ * Rollback candidates: READY production deployments, newest first.
+ * [0] is treated as current production, [1] as the rollback target.
+ */
+export async function listProductionDeployments(
+  token: string,
+  project: string,
+  scope?: VercelScope,
+  limit = 10
+): Promise<DeploySummary[]> {
+  const all = await listDeployments(token, project, 50, scope);
+  return all
+    .filter((d) => d.target === "production" && String(d.state).toUpperCase() === "READY")
+    .slice(0, limit);
 }

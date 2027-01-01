@@ -18,7 +18,7 @@
 
 import { createSign } from "node:crypto";
 import { config } from "../config.js";
-import { pfetch, ProviderError, parseRepo, positiveId, mapError } from "./http.js";
+import { pfetch, ProviderError, parseRepo, positiveId, mapError, redactSecrets } from "./http.js";
 import type { ValidationResult } from "./index.js";
 
 export interface GithubConn {
@@ -995,5 +995,286 @@ export async function deleteRepoWebhook(conn: GithubConn, full: string, webhookU
   const existing = (hooks as any[]).find((h) => h.config?.url === webhookUrl);
   if (!existing) return false;
   await gh(token, `${API}/repos/${repo.owner}/${repo.repo}/hooks/${existing.id}`, { method: "DELETE" });
+  return true;
+}
+
+// ── Org repos, file/branch delete, tree, checks, job logs, inbox ──
+
+const ORG_RE = /^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})$/;
+
+/** Create a repo inside an organization the user can create repos in. */
+export async function createOrgRepo(
+  conn: GithubConn,
+  org: string,
+  name: string,
+  opts: { description?: string; isPrivate?: boolean; autoInit?: boolean } = {}
+): Promise<RepoSummary> {
+  if (!ORG_RE.test(org)) throw new ProviderError(`"${org}" isn't a valid organization name.`);
+  const token = await githubAccessToken(conn, "user");
+  const r = await gh(token, `${API}/orgs/${encodeURIComponent(org)}/repos`, {
+    method: "POST",
+    body: {
+      name,
+      description: opts.description,
+      private: opts.isPrivate ?? true,
+      auto_init: opts.autoInit ?? true,
+    },
+  });
+  return {
+    fullName: r.full_name,
+    private: r.private,
+    url: r.html_url,
+    description: r.description ?? undefined,
+    updatedAt: r.updated_at ?? undefined,
+  };
+}
+
+/** Delete one file. Resolves the blob sha first; GitHub requires it. */
+export async function deleteFile(
+  conn: GithubConn,
+  full: string,
+  path: string,
+  opts: { branch?: string; message?: string; sha?: string } = {}
+) {
+  const repo = parseRepo(full);
+  if (!repo) throw new ProviderError(`"${full}" isn't in owner/name form.`);
+  const token = await githubAccessToken(conn);
+  let sha = opts.sha;
+  if (!sha) {
+    const existing = await getFile(conn, full, path, opts.branch);
+    sha = existing.sha;
+  }
+  const body: Record<string, unknown> = {
+    message: opts.message ?? `Delete ${path} via Tandem`,
+    sha,
+  };
+  if (opts.branch) body.branch = opts.branch;
+  const r = await gh(token, `${API}/repos/${repo.owner}/${repo.repo}/contents/${safeFilePath(path)}`, {
+    method: "DELETE",
+    body,
+  });
+  return { commitSha: r.commit?.sha, htmlUrl: r.commit?.html_url };
+}
+
+export interface TreeEntry {
+  path: string;
+  type: string; // blob | tree
+  size?: number;
+}
+
+/** Recursive repo tree for a branch (default branch when omitted). */
+export async function getRepoTree(
+  conn: GithubConn,
+  full: string,
+  branch?: string
+): Promise<{ branch: string; entries: TreeEntry[]; truncated: boolean; total: number }> {
+  const repo = parseRepo(full);
+  if (!repo) throw new ProviderError(`"${full}" isn't in owner/name form.`);
+  const token = await githubAccessToken(conn);
+  let ref = branch;
+  if (!ref) {
+    const r = await gh(token, `${API}/repos/${repo.owner}/${repo.repo}`);
+    ref = (r.default_branch as string | undefined) ?? "main";
+  }
+  const data = await gh(
+    token,
+    `${API}/repos/${repo.owner}/${repo.repo}/git/trees/${encodeURIComponent(ref)}?recursive=1`
+  );
+  const rows = (data.tree ?? []) as any[];
+  return {
+    branch: ref,
+    entries: rows.map((e) => ({ path: e.path, type: e.type, size: e.size ?? undefined })),
+    truncated: Boolean(data.truncated),
+    total: rows.length,
+  };
+}
+
+export interface CheckRunSummary {
+  name: string;
+  status: string;
+  conclusion: string | null;
+  url?: string;
+}
+
+/** Detailed checks for a PR head: check-runs + legacy commit statuses. */
+export async function getPRChecks(
+  conn: GithubConn,
+  full: string,
+  number: number
+): Promise<{
+  number: number;
+  title: string;
+  headSha: string;
+  summary: CheckSummary;
+  runs: CheckRunSummary[];
+  combinedStatus?: string;
+}> {
+  if (!positiveId(number)) throw new ProviderError("Invalid pull request number.");
+  const repo = parseRepo(full);
+  if (!repo) throw new ProviderError(`"${full}" isn't in owner/name form.`);
+  const token = await githubAccessToken(conn);
+  const p = await gh(token, `${API}/repos/${repo.owner}/${repo.repo}/pulls/${number}`);
+  const headSha = String(p.head?.sha ?? "");
+  if (!headSha) throw new ProviderError(`PR #${number} has no head commit to check.`);
+  const data = await gh(
+    token,
+    `${API}/repos/${repo.owner}/${repo.repo}/commits/${encodeURIComponent(headSha)}/check-runs?per_page=100`
+  );
+  const runs: CheckRunSummary[] = ((data.check_runs ?? []) as any[]).map((r) => ({
+    name: r.name,
+    status: r.status,
+    conclusion: r.conclusion ?? null,
+    url: r.html_url ?? undefined,
+  }));
+  let combinedStatus: string | undefined;
+  try {
+    const combined = await gh(
+      token,
+      `${API}/repos/${repo.owner}/${repo.repo}/commits/${encodeURIComponent(headSha)}/status`
+    );
+    if (combined?.total_count > 0) combinedStatus = String(combined.state);
+  } catch {
+    combinedStatus = undefined; // statuses are optional detail
+  }
+  return {
+    number: p.number,
+    title: p.title,
+    headSha: headSha.slice(0, 7),
+    summary: summarizeChecks(runs),
+    runs,
+    combinedStatus,
+  };
+}
+
+/** Delete a branch ref. Refuses the default branch. */
+export async function deleteBranch(conn: GithubConn, full: string, branch: string) {
+  const repo = parseRepo(full);
+  if (!repo) throw new ProviderError(`"${full}" isn't in owner/name form.`);
+  const token = await githubAccessToken(conn);
+  const r = await gh(token, `${API}/repos/${repo.owner}/${repo.repo}`);
+  if (branch === r.default_branch)
+    throw new ProviderError(`"${branch}" is the default branch of ${full} — GitHub won't delete it, and neither will Tandem.`);
+  const refPath = branch.split("/").map(encodeURIComponent).join("/");
+  await gh(token, `${API}/repos/${repo.owner}/${repo.repo}/git/refs/heads/${refPath}`, { method: "DELETE" });
+  return { branch };
+}
+
+export interface RunJobSummary {
+  id: number;
+  name: string;
+  status: string;
+  conclusion: string | null;
+  url?: string;
+}
+
+export async function listRunJobs(conn: GithubConn, full: string, runId: number): Promise<RunJobSummary[]> {
+  if (!positiveId(runId)) throw new ProviderError("Invalid run id.");
+  const repo = parseRepo(full);
+  if (!repo) throw new ProviderError(`"${full}" isn't in owner/name form.`);
+  const token = await githubAccessToken(conn);
+  const data = await gh(token, `${API}/repos/${repo.owner}/${repo.repo}/actions/runs/${runId}/jobs?per_page=50`);
+  return ((data.jobs ?? []) as any[]).map((j) => ({
+    id: j.id,
+    name: j.name,
+    status: j.status,
+    conclusion: j.conclusion ?? null,
+    url: j.html_url ?? undefined,
+  }));
+}
+
+/**
+ * Tail of one job's log. GitHub redirects to a signed plain-text URL;
+ * the redirect is followed manually WITHOUT the Authorization header,
+ * so the token only ever goes to api.github.com. The signed URL is
+ * never logged or echoed. Output is secret-redacted.
+ */
+export async function getJobLogTail(
+  conn: GithubConn,
+  full: string,
+  jobId: number,
+  tailLines = 40
+): Promise<{ lines: string[]; totalLines: number }> {
+  if (!positiveId(jobId)) throw new ProviderError("Invalid job id.");
+  const repo = parseRepo(full);
+  if (!repo) throw new ProviderError(`"${full}" isn't in owner/name form.`);
+  const token = await githubAccessToken(conn);
+  let res = await gh(token, `${API}/repos/${repo.owner}/${repo.repo}/actions/jobs/${jobId}/logs`, {
+    raw: true,
+    redirect: "manual",
+    headers: { Accept: "text/plain" },
+  });
+  if (res.status >= 300 && res.status < 400) {
+    const location = res.headers.get("location");
+    await res.text().catch(() => "");
+    if (!location || !location.startsWith("https://"))
+      throw new ProviderError("GitHub returned an unexpected redirect for the job log.");
+    res = await fetch(location, {
+      signal: AbortSignal.timeout(20000),
+      headers: { Accept: "text/plain", "User-Agent": "Tandem-Bot" },
+    });
+  }
+  const text = (await res.text()).slice(0, 2_000_000);
+  if (!res.ok) {
+    let data: any = {};
+    try {
+      data = JSON.parse(text);
+    } catch {
+      data = { message: text.slice(0, 200) };
+    }
+    throw mapError(res.status, data, `${API}/repos/${repo.owner}/${repo.repo}/actions/jobs/${jobId}/logs`);
+  }
+  const all: string[] = text.split("\n").filter((l: string) => l.trim().length > 0);
+  return {
+    lines: all.slice(-tailLines).map((l: string) => redactSecrets(l).slice(0, 250)),
+    totalLines: all.length,
+  };
+}
+
+export interface NotificationSummary {
+  id: string;
+  title: string;
+  type: string;
+  repo: string;
+  reason: string;
+  unread: boolean;
+  updatedAt?: string;
+  url?: string;
+}
+
+/** The user's notification inbox. Needs a user token + notifications scope. */
+export async function listNotifications(
+  conn: GithubConn,
+  opts: { all?: boolean; perPage?: number } = {}
+): Promise<NotificationSummary[]> {
+  const token = await githubAccessToken(conn, "user");
+  const rows = await gh(
+    token,
+    `${API}/notifications?all=${opts.all ? "true" : "false"}&per_page=${opts.perPage ?? 20}`
+  );
+  return ((rows ?? []) as any[]).map((n) => ({
+    id: String(n.id),
+    title: n.subject?.title ?? "(no title)",
+    type: n.subject?.type ?? "Notification",
+    repo: n.repository?.full_name ?? "",
+    reason: n.reason ?? "",
+    unread: Boolean(n.unread),
+    updatedAt: n.updated_at ?? undefined,
+    url: n.repository?.html_url ?? undefined,
+  }));
+}
+
+export async function markNotificationRead(conn: GithubConn, threadId: string) {
+  if (!/^\d+$/.test(String(threadId))) throw new ProviderError("Invalid notification id.");
+  const token = await githubAccessToken(conn, "user");
+  await gh(token, `${API}/notifications/threads/${encodeURIComponent(threadId)}`, { method: "PATCH", body: {} });
+  return true;
+}
+
+export async function markAllNotificationsRead(conn: GithubConn) {
+  const token = await githubAccessToken(conn, "user");
+  await gh(token, `${API}/notifications`, {
+    method: "PUT",
+    body: { last_read_at: new Date().toISOString(), read: true },
+  });
   return true;
 }

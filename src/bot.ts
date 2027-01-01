@@ -15,7 +15,9 @@ import {
   saveConnection,
   listConnections,
   removeConnection,
+  setActiveAccount,
   getConnection,
+  type ConnectionInfo,
   getPending,
   setPending,
   clearPending,
@@ -26,14 +28,17 @@ import {
   mainMenuKeyboard,
   homeKeyboard,
   connectKeyboard,
-  githubKeyboard,
-  vercelKeyboard,
   shipKeyboard,
   settingsKeyboard,
   cancelFlowKeyboard,
   disconnectKeyboard,
   connectDoneKeyboard,
+  connectionsKeyboard,
+  connectChoiceKeyboard,
+  providerScreenKeyboard,
   genKeyKeyboard,
+  type AccountButton,
+  type ProviderAccountsGroup,
 } from "./keyboards.js";
 import { VERSION } from "./version.js";
 import { PROVIDER_LIST, providerDef, validateToken, ProviderError } from "./providers/index.js";
@@ -47,12 +52,17 @@ import { escapeHtml, looksSecret, runConfirm, runConfirmAction, registerConfirmA
 
 // Command modules (Phases 3–9)
 import { register as registerGithub, cmdRepos, cmdCreateRepo, cmdSearch, cmdStar, cmdUnstar, cmdFork, cmdCommits, cmdCommitInfo, cmdPr, cmdIssue, cmdRepoEdit, cmdRepoDelete } from "./commands/github.js";
-import { register as registerVercel, cmdDeploy, cmdDeployments, cmdProjects, cmdPromote, cmdDeploymentCancel, cmdProjectDelete } from "./commands/vercel.js";
-import { register as registerCloudflare, cmdZones, cmdDns, cmdDnsAdd, cmdPurge } from "./commands/cloudflare.js";
-import { register as registerRender, cmdServices, cmdRestart } from "./commands/render.js";
+import { register as registerVercel, cmdDeploy, cmdDeployments, cmdProjects, cmdPromote, cmdDeploymentCancel, cmdProjectDelete, cmdEnv, cmdDomains } from "./commands/vercel.js";
+import { register as registerCloudflare, cmdZones, cmdDns, cmdDnsAdd, cmdPurge, cmdWorkers } from "./commands/cloudflare.js";
+import { register as registerRender, cmdServices, cmdRestart, cmdScale, cmdSuspend, cmdResume, cmdServiceLogs } from "./commands/render.js";
 import {
   register as registerMonitoring,
   cmdActivity,
+  cmdWatch,
+  cmdUnwatch,
+  cmdAlerts,
+  cmdDigest,
+  cmdNotifications,
 } from "./commands/monitoring.js";
 import { register as registerWorkflows, cmdRun, cmdWorkflows } from "./commands/workflows.js";
 
@@ -61,8 +71,8 @@ export function botCommands() {
     { command: "start", description: "Home screen" },
     { command: "help", description: "Help by section" },
     { command: "connect", description: "Connect GitHub, Vercel and more" },
-    { command: "connections", description: "Connected providers" },
-    { command: "disconnect", description: "Disconnect a provider" },
+    { command: "connections", description: "Accounts per provider, switch active" },
+    { command: "disconnect", description: "Disconnect one account" },
     { command: "repos", description: "List GitHub repositories" },
     { command: "create_repo", description: "Create a repository" },
     { command: "deploy", description: "Deploy a Vercel project" },
@@ -113,15 +123,171 @@ export function isOwnerCtx(ctx: Context): boolean {
   );
 }
 
+// ── Multi-account helpers ───────────────────────────────────────────
+
+/**
+ * Display label for an account. Strips the legacy Vercel team suffix some
+ * identities still carry ("@me [team:abc]") so screens show a clean name.
+ * Labels/identities only — a token never reaches a screen or a log.
+ */
+export function accountLabel(conn: Pick<ConnectionInfo, "label" | "identity" | "provider">): string {
+  const raw = (conn.label || conn.identity || conn.provider).trim();
+  return raw.replace(/\s*\[(?:team:[^\]]+|personal)\]\s*$/i, "") || conn.provider;
+}
+
+function toAccountButton(conn: ConnectionInfo): AccountButton {
+  return {
+    provider: conn.provider,
+    accountId: conn.accountId,
+    label: accountLabel(conn),
+    active: conn.active,
+  };
+}
+
+/** Accounts grouped by provider, in registry order, unknown providers last. */
+function groupAccounts(conns: ConnectionInfo[]): ProviderAccountsGroup[] {
+  const groups: ProviderAccountsGroup[] = PROVIDER_LIST.map((p) => ({
+    name: p.name,
+    displayName: p.displayName,
+    icon: p.icon,
+    accounts: conns.filter((c) => c.provider === p.name).map(toAccountButton),
+    canAdd: providerEnabled(p.name),
+  }));
+  for (const conn of conns) {
+    if (!groups.some((g) => g.name === conn.provider)) {
+      groups.push({
+        name: conn.provider,
+        displayName: conn.provider,
+        icon: "🔌",
+        accounts: conns.filter((c) => c.provider === conn.provider).map(toAccountButton),
+        canAdd: false,
+      });
+    }
+  }
+  return groups;
+}
+
+const authHow = (t: string) =>
+  t === "app_install" ? "installed app" : t === "oauth" ? "login flow" : "token";
+
+/** Edit the callback message when there is one, else send a fresh reply. */
+async function replyOrEdit(
+  ctx: Context,
+  text: string,
+  keyboard: { reply_markup: unknown }
+) {
+  const extra = { parse_mode: "HTML" as const, reply_markup: keyboard.reply_markup as never };
+  if (ctx.callbackQuery?.message) {
+    try {
+      return await ctx.editMessageText(text, extra);
+    } catch { /* message too old or unchanged; fall through to a fresh one */ }
+  }
+  return ctx.reply(text, extra);
+}
+
+/**
+ * Connections screen: accounts grouped by provider with the active one
+ * marked. Tap an account to switch, 🗑 to disconnect just that account,
+ * Add account per provider.
+ */
+export async function showConnections(ctx: Context, edit = false, notice?: string) {
+  const user = await userFromCtx(ctx);
+  if (!user) return ctx.reply("I couldn't identify your Telegram account.");
+  const conns = await listConnections(user.telegramUserId);
+  const groups = groupAccounts(conns);
+  const sections = groups
+    .filter((g) => g.accounts.length > 0 || g.canAdd)
+    .map((g) => {
+      if (!g.accounts.length) return `${g.icon} <b>${g.displayName}</b>\n○ not connected`;
+      const lines = g.accounts.map((a) => {
+        const conn = conns.find((c) => c.accountId === a.accountId && c.provider === a.provider);
+        return (
+          `${a.active ? "●" : "○"} ${escapeHtml(a.label)}${a.active ? " <b>(active)</b>" : ""}` +
+          (conn ? ` · via ${authHow(conn.authType)} · since ${new Date(conn.connectedAt).toLocaleDateString()}` : "")
+        );
+      });
+      return `${g.icon} <b>${g.displayName}</b>\n${lines.join("\n")}`;
+    });
+  const text =
+    `🔌 <b>Connections</b>\n\n` +
+    (notice ? `${notice}\n\n` : "") +
+    (conns.length
+      ? `Tap an account to make it active. 🗑 disconnects only that account.\n\n`
+      : `Nothing connected yet. Add your first account below.\n\n`) +
+    sections.join("\n\n");
+  const keyboard = connectionsKeyboard(groups);
+  return edit ? replyOrEdit(ctx, text, keyboard) : ctx.reply(text, {
+    parse_mode: "HTML",
+    reply_markup: keyboard.reply_markup,
+  });
+}
+
+/**
+ * Provider screen (GitHub/Vercel): shows the active account and, when
+ * several are connected, a switcher. Commands always run as the active
+ * account, so the screen says which one that is.
+ */
+export async function showProvider(ctx: Context, provider: string, edit = false, notice?: string) {
+  const def = providerDef(provider);
+  if (!def) return ctx.reply("Unknown provider.");
+  const user = await userFromCtx(ctx);
+  const accounts = user ? await listConnections(user.telegramUserId, provider) : [];
+  const active = accounts.find((c) => c.active) ?? accounts[0];
+  const blurb =
+    provider === "github"
+      ? "Repositories, pull requests, issues and Actions. Or type \"list my repos\"."
+      : provider === "vercel"
+        ? "Projects and production deployments. Or type \"deploy my-app\"."
+        : "";
+  const accountLine = !accounts.length
+    ? `○ No ${def.displayName} account connected yet.`
+    : `● Active account: <b>${escapeHtml(accountLabel(active))}</b>` +
+      (accounts.length > 1
+        ? `\n${accounts.length} accounts connected. Tap another below to switch; commands run as the active one.`
+        : "");
+  const text =
+    `${def.icon} <b>${def.displayName}</b>\n\n` +
+    (notice ? `${notice}\n\n` : "") +
+    `${accountLine}\n\n${blurb}`;
+  const keyboard = providerScreenKeyboard(provider, accounts.map(toAccountButton));
+  return edit ? replyOrEdit(ctx, text, keyboard) : ctx.reply(text, {
+    parse_mode: "HTML",
+    reply_markup: keyboard.reply_markup,
+  });
+}
+
+/**
+ * Disconnect confirmation for one named account. Shows provider + label,
+ * and what happens to the remaining accounts, before anything is deleted.
+ */
+async function confirmDisconnect(ctx: Context, conn: ConnectionInfo, siblingCount: number) {
+  const def = providerDef(conn.provider);
+  const name = def?.displayName ?? conn.provider;
+  const rest =
+    siblingCount > 0
+      ? `Your other ${name} account${siblingCount === 1 ? "" : "s"} stay connected` +
+        (conn.active ? `, and the next one becomes active.` : `.`)
+      : `That removes your only ${name} connection.`;
+  return replyOrEdit(
+    ctx,
+    `🗑 Really disconnect ${def?.icon ?? "🔌"} <b>${escapeHtml(name)}</b> account <b>${escapeHtml(accountLabel(conn))}</b>?\n\n` +
+      `Only this account's stored credential is deleted. ${rest}`,
+    disconnectKeyboard(conn.provider, conn.accountId, accountLabel(conn))
+  );
+}
+
 /** The one home screen: state-aware, edited in place from callbacks. */
 export async function showHome(ctx: Context, edit = false) {
   const user = await userFromCtx(ctx);
   const conns = user ? await listConnections(user.telegramUserId) : [];
-  const connected = conns.map((c) => c.provider);
+  const connected = [...new Set(conns.map((c) => c.provider))];
   const status = PROVIDER_LIST.filter((p) => providerEnabled(p.name))
     .map((p) => {
-      const c = conns.find((x) => x.provider === p.name);
-      return c ? `${p.icon} ${p.displayName} connected${c.identity ? ` as ${escapeHtml(c.identity)}` : ""}` : `${p.icon} ${p.displayName} not connected`;
+      const accounts = conns.filter((x) => x.provider === p.name);
+      const active = accounts.find((x) => x.active) ?? accounts[0];
+      if (!active) return `${p.icon} ${p.displayName} not connected`;
+      const more = accounts.length > 1 ? ` (+${accounts.length - 1} more)` : "";
+      return `${p.icon} ${p.displayName} ● ${escapeHtml(accountLabel(active))}${more}`;
     })
     .join(" · ");
   const held = PROVIDER_LIST.filter((p) => !providerEnabled(p.name)).map((p) => p.displayName);
@@ -145,7 +311,17 @@ export async function showHome(ctx: Context, edit = false) {
 
 // ── Connect flows ───────────────────────────────────────────────────
 
-async function startConnect(ctx: Context, providerRaw: string) {
+export type ConnectIntent = { mode: "add" | "replace"; accountId?: string };
+
+/**
+ * Connect entry point. When the provider already has accounts and the
+ * user has not said what they want, this stops at an explicit choice:
+ * Add another account, or Replace one named account. Only after that
+ * choice are OAuth links minted (state bound to mode + accountId) or a
+ * token paste armed (pending data bound the same way), so a connect can
+ * never silently overwrite the wrong account.
+ */
+async function startConnect(ctx: Context, providerRaw: string, intent?: ConnectIntent) {
   const provider = storageProvider(providerRaw as OAuthProvider);
   if (!providerEnabled(provider)) {
     return comingSoon(ctx, provider === "cloudflare" ? "Cloudflare" : "Render");
@@ -160,18 +336,36 @@ async function startConnect(ctx: Context, providerRaw: string) {
   const user = await userFromCtx(ctx);
   if (!user) return ctx.reply("I couldn't identify your Telegram account.");
 
-  const existing = await getConnection(user.telegramUserId, provider);
-  if (existing && !(ctx as unknown as { _replace?: boolean })._replace) {
-    return ctx.reply(
-      `${def.icon} <b>${def.displayName}</b> is already connected${existing.identity ? ` as ${escapeHtml(existing.identity)}` : ""} (via ${escapeHtml(existing.authType)}).`,
-      {
-        parse_mode: "HTML",
-        reply_markup: Markup.inlineKeyboard([
-          [Markup.button.callback("🔁 Replace connection", `replace:${provider}`)],
-          [Markup.button.callback("⬅️ Home", "nav:home")],
-        ]).reply_markup,
-      }
+  const accounts = await listConnections(user.telegramUserId, provider);
+
+  if (!intent && accounts.length > 0) {
+    const lines = accounts.map(
+      (c) => `${c.active ? "●" : "○"} ${escapeHtml(accountLabel(c))}${c.active ? " <b>(active)</b>" : ""} · via ${authHow(c.authType)}`
     );
+    return replyOrEdit(
+      ctx,
+      `${def.icon} <b>${def.displayName}</b> already has ${accounts.length === 1 ? "an account" : `${accounts.length} accounts`} connected:\n\n` +
+        `${lines.join("\n")}\n\n` +
+        `Add another account alongside ${accounts.length === 1 ? "it" : "them"}, or replace one? ` +
+        `Replacing swaps only that account's credential; the others stay untouched.`,
+      connectChoiceKeyboard(provider, def.displayName, accounts.map(toAccountButton))
+    );
+  }
+
+  const mode = intent?.mode ?? "add";
+  let replaceTarget: ConnectionInfo | undefined;
+  if (mode === "replace") {
+    replaceTarget = accounts.find((c) => c.accountId === intent?.accountId);
+    if (!replaceTarget) {
+      return replyOrEdit(
+        ctx,
+        `That ${def.displayName} account is no longer connected, so there is nothing to replace. Nothing was changed.`,
+        Markup.inlineKeyboard([
+          [Markup.button.callback("🔌 Connections", "settings:connections")],
+          [Markup.button.callback("🏠 Home", "nav:home")],
+        ])
+      );
+    }
   }
 
   if (!vaultReady()) {
@@ -190,30 +384,55 @@ async function startConnect(ctx: Context, providerRaw: string) {
     );
   }
 
-  // Preferred: OAuth / GitHub App login buttons.
+  // Preferred: OAuth / GitHub App login buttons. The state record binds
+  // mode + accountId server-side; the callback saves into exactly that
+  // slot and cannot be redirected by editing the link.
   const buttons: any[] = [];
   const options = connectOptions();
   for (const opt of options) {
     if (storageProvider(opt.provider) !== provider) continue;
     const nonce = randomHex(16);
-    await saveOAuthState(nonce, user.telegramUserId, opt.provider);
+    await saveOAuthState(nonce, user.telegramUserId, opt.provider, {
+      mode,
+      accountId: replaceTarget?.accountId,
+    });
     const url = `${config.publicBaseUrl}/api/oauth/start?provider=${opt.provider}&state=${nonce}`;
     buttons.push([Markup.button.url(opt.label, url)]);
   }
 
   // Fallback: paste a token/key directly. Pending state is set ONLY when
   // the user taps paste, so ordinary messages are never eaten as tokens.
-  buttons.push([Markup.button.callback("🔑 I'll paste a token instead", `paste:${provider}`)]);
+  // The paste callback carries the same mode + accountId binding.
+  const pasteData =
+    mode === "replace"
+      ? `paste:${provider}:replace:${replaceTarget!.accountId}`
+      : `paste:${provider}:add`;
+  buttons.push([Markup.button.callback("🔑 I'll paste a token instead", pasteData)]);
   buttons.push([Markup.button.callback("🚫 Cancel", "flow:cancel")]);
 
   const mine = options.filter((o) => storageProvider(o.provider) === provider);
   const how =
     mine.length > 0
-      ? `Tap <b>Log in</b> and Tandem gets access the official way — nothing to copy.`
+      ? `Tap <b>Log in</b> and Tandem gets access the official way — nothing to copy.` +
+        (mode === "add" && accounts.length > 0
+          ? ` Log in as the new account; if you log in as an account that is already connected, that account is refreshed instead of duplicated.`
+          : "")
       : `${escapeHtml(def.tokenHelp)}\n\nThen tap paste below and send it here.`;
 
+  const heading =
+    mode === "replace"
+      ? `🔁 <b>Replace ${def.displayName} account ${escapeHtml(accountLabel(replaceTarget!))}</b>\n\n` +
+        `The new login or token takes this account's place. ` +
+        (accounts.length > 1
+          ? `Your other ${def.displayName} accounts stay connected and untouched.\n\n`
+          : `Until it finishes, the current connection keeps working.\n\n`)
+      : accounts.length > 0
+        ? `➕ <b>Add another ${def.displayName} account</b>\n\n` +
+          `Your existing ${accounts.length === 1 ? "account stays" : "accounts stay"} connected. The new account becomes the active one.\n\n`
+        : `${def.icon} <b>Connect ${def.displayName}</b>\n\n`;
+
   return ctx.reply(
-    `${def.icon} <b>Connect ${def.displayName}</b>\n\n${how}\n\n` +
+    `${heading}${how}\n\n` +
       `🔒 Either way, the credential is encrypted immediately (AES-256-GCM), ` +
       `never shown back, and I'll try to delete your token message.\n\n` +
       `Send /cancel to abort.`,
@@ -230,8 +449,9 @@ export function helpText(): string {
 <b>Tandem help</b>
 
 <b>Connect</b>
-/connect — log in or paste a token
-/connections · /disconnect · /reconnect · /permissions
+/connect — log in or paste a token (add or replace an account)
+/connections — accounts per provider; tap one to switch the active account
+/disconnect · /reconnect · /permissions
 
 <b>GitHub</b>
 /repos [page] · /create_repo &lt;name&gt; [private|public]
@@ -239,16 +459,24 @@ export function helpText(): string {
 /branches owner/name · /commits owner/name · /search query
 /pr list owner/name · /issue list owner/name · /runs owner/name
 /star owner/name · /fork owner/name · /repo_delete owner/name
+/create_org_repo org name · /tree owner/name · /file_delete owner/name path
+/pr_checks owner/name number · /branch_delete owner/name branch
+/run_logs owner/name run_id · /gh_notifications
 
 <b>Vercel</b>
 /projects · /project name · /deploy project · /deployments [project]
-/env project · /domains project · /logs deployment_id · /promote deployment_id
+/env project [target] · /domains project · /logs deployment_id [runtime|build]
+/deploy project preview · /rollback project · /aliases [project]
+/project_settings project · /protection project · /domain_status project domain
+/vercel_team — pick the team for the active Vercel account
 ${cf ? `
 <b>Cloudflare</b>
 /zones · /dns zone · /dns_add zone TYPE name "content" · /purge zone
+/workers · /pages · /r2 · /kv · /d1 · /security_level zone [level] · /analytics zone
 ` : ""}${render ? `
 <b>Render</b>
-/services · /service id · /restart id
+/services · /service id · /restart id · /service_deploy id · /service_logs id
+/service_env id · /scale id count · /service_domains id · /suspend id · /resume id
 ` : ""}
 <b>Workflows and monitoring</b>
 /workflows · /run ship_it name · /diagnose · /activity
@@ -262,6 +490,29 @@ Or type it plainly: "create a private repo called calder-api",
 ${!cf || !render ? `<i>Coming soon: ${[!cf && "Cloudflare", !render && "Render"].filter(Boolean).join(" and ")}.</i>\n` : ""}
 <i>Tandem v${VERSION}</i>
 `.trim();
+}
+
+/** Switch active account by label or id (NLP "use my vercel account @x"). */
+export async function cmdAccountUse(ctx: Context, args: string[]) {
+  const [provider, wanted] = args;
+  const user = await userFromCtx(ctx);
+  if (!user || !provider || !wanted) return ctx.reply("Usage: switch my <provider> account to <label>");
+  const accounts = await listConnections(user.telegramUserId, provider);
+  const norm = (v: string) => v.toLowerCase().replace(/^@/, "");
+  const target = accounts.find(
+    (a) => a.accountId === wanted || norm(a.label) === norm(wanted) || norm(a.identity ?? "") === norm(wanted)
+  );
+  if (!target) {
+    return ctx.reply(
+      accounts.length
+        ? `No ${escapeHtml(provider)} account matches <b>${escapeHtml(wanted)}</b>. Connected: ${accounts.map((a) => escapeHtml(a.label)).join(", ")}`
+        : `No ${escapeHtml(provider)} accounts connected. Use /connect.`,
+      { parse_mode: "HTML" }
+    );
+  }
+  await setActiveAccount(user.telegramUserId, provider, target.accountId);
+  await logActivity(user.telegramUserId, provider, "account.switch", `${provider}:${target.label}`).catch(() => {});
+  return ctx.reply(`✅ Active ${escapeHtml(provider)} account: <b>${escapeHtml(target.label)}</b>`, { parse_mode: "HTML" });
 }
 
 // ── Bot factory ─────────────────────────────────────────────────────
@@ -280,6 +531,10 @@ export function createBot() {
       fork: cmdFork,
       pr: cmdPr,
       issue: cmdIssue,
+      scale: (c, a) => (providerEnabled("render") ? cmdScale(c, a) : comingSoon(c, "Render")),
+      suspend: (c, a) => (providerEnabled("render") ? cmdSuspend(c, a) : comingSoon(c, "Render")),
+      resume: (c, a) => (providerEnabled("render") ? cmdResume(c, a) : comingSoon(c, "Render")),
+      "account-use": cmdAccountUse,
     };
     const fn = table[command];
     if (fn) await fn(ctx, cmdArgs);
@@ -338,7 +593,7 @@ export function createBot() {
     // so a forgotten flow can never eat the next innocent message.
     const msgText = ctx.message && "text" in ctx.message ? ctx.message.text : "";
     const cbData = ctx.callbackQuery && "data" in ctx.callbackQuery ? String(ctx.callbackQuery.data) : "";
-    const isFlowTap = /^(nav:|welcome:|settings:|github:|deploy:|vercel:|ship:|soon:)/.test(cbData);
+    const isFlowTap = /^(nav:|welcome:|settings:|github:|deploy:|vercel:|ship:|soon:|conn:|connect:|disconnect:|replace:)/.test(cbData);
     if ((msgText.startsWith("/") && !msgText.startsWith("/cancel")) || MENU_LABELS.has(msgText) || isFlowTap) {
       const pending = await getPending(ctx.from.id).catch(() => undefined);
       if (pending) {
@@ -358,11 +613,16 @@ export function createBot() {
     if (payload.startsWith("connected_")) {
       const provider = payload.slice("connected_".length);
       const def = providerDef(provider);
-      const conns = user ? await listConnections(user.telegramUserId) : [];
-      const conn = conns.find((c) => c.provider === provider);
+      const conns = user ? await listConnections(user.telegramUserId, provider) : [];
+      // The just-saved account is the active one; name it so the user can
+      // see exactly which account landed (and that others were untouched).
+      const conn = conns.find((c) => c.active) ?? conns[0];
       if (!def) return showHome(ctx);
       return ctx.reply(
-        `${def.icon} <b>${def.displayName} connected!</b>${conn?.identity ? `\nAccount: ${escapeHtml(conn.identity)}` : ""}\n\nWhat next?`,
+        `${def.icon} <b>${def.displayName} connected!</b>` +
+          (conn ? `\nAccount: <b>${escapeHtml(accountLabel(conn))}</b> (now active)` : "") +
+          (conns.length > 1 ? `\n${conns.length} ${def.displayName} accounts connected in total.` : "") +
+          `\n\nWhat next?`,
         { parse_mode: "HTML", reply_markup: connectDoneKeyboard(provider).reply_markup }
       );
     }
@@ -397,6 +657,12 @@ export function createBot() {
   bot.command("profile", async (ctx) => {
     const user = await userFromCtx(ctx);
     if (!user) return ctx.reply("I couldn't identify your Telegram account.");
+    const conns = await listConnections(user.telegramUserId);
+    const services = PROVIDER_LIST.filter((p) => conns.some((c) => c.provider === p.name)).map((p) => {
+      const accounts = conns.filter((c) => c.provider === p.name);
+      const active = accounts.find((c) => c.active) ?? accounts[0];
+      return `${p.displayName} ● ${escapeHtml(accountLabel(active))}${accounts.length > 1 ? ` (+${accounts.length - 1} more)` : ""}`;
+    });
     return ctx.reply(
       `<b>👤 Your Tandem profile</b>\n\n` +
         `Name: ${escapeHtml(user.firstName ?? "—")}\n` +
@@ -404,16 +670,20 @@ export function createBot() {
         `Telegram ID: <code>${user.telegramUserId}</code>\n` +
         `Workspace: <code>${user.workspaceId}</code>\n` +
         `Member since: ${user.createdAt.toLocaleDateString()}\n` +
-        `Connected services: ${user.connectedProviders.length ? user.connectedProviders.join(", ") : "none yet"}`,
+        `Connected services: ${services.length ? services.join(" · ") : "none yet"}`,
       { parse_mode: "HTML" }
     );
   });
 
   const sendStatus = async (ctx: Context) => {
     const user = await userFromCtx(ctx);
+    const conns = user ? await listConnections(user.telegramUserId) : [];
     const lines = PROVIDER_LIST.map((p) => {
-      const connected = user?.connectedProviders.includes(p.name);
-      return `${connected ? "🟢" : "⚪"} ${p.displayName} — ${connected ? "connected" : "not connected"}`;
+      const accounts = conns.filter((c) => c.provider === p.name);
+      const active = accounts.find((c) => c.active) ?? accounts[0];
+      return active
+        ? `🟢 ${p.displayName} — ● ${escapeHtml(accountLabel(active))} active${accounts.length > 1 ? ` (${accounts.length} accounts)` : ""}`
+        : `⚪ ${p.displayName} — not connected`;
     });
     const storage =
       storageMode() === "postgres"
@@ -503,19 +773,19 @@ export function createBot() {
       );
     }
 
-    const options = connectOptions();
+    // No direct OAuth links here: a provider with existing accounts must
+    // go through the Add another vs Replace choice first, so links are
+    // only minted inside startConnect with the mode bound into the state.
+    const conns = await listConnections(user.telegramUserId);
     const buttons: any[] = [];
-    for (const opt of options) {
-      if (!providerEnabled(storageProvider(opt.provider))) continue; // held back
-      const nonce = randomHex(16);
-      await saveOAuthState(nonce, user.telegramUserId, opt.provider);
-      buttons.push([
-        Markup.button.url(opt.label, `${config.publicBaseUrl}/api/oauth/start?provider=${opt.provider}&state=${nonce}`),
-      ]);
-    }
     for (const p of PROVIDER_LIST) {
       if (!providerEnabled(p.name)) continue; // held back: no dead buttons
-      buttons.push([Markup.button.callback(`${p.icon} ${p.displayName} — log in or paste token`, `connect:${p.name}`)]);
+      const accounts = conns.filter((c) => c.provider === p.name);
+      const active = accounts.find((c) => c.active) ?? accounts[0];
+      const label = active
+        ? `${p.icon} ${p.displayName} — ● ${accountLabel(active)}${accounts.length > 1 ? ` (+${accounts.length - 1} more)` : ""}`
+        : `${p.icon} ${p.displayName} — log in or paste token`;
+      buttons.push([Markup.button.callback(label.slice(0, 60), `connect:${p.name}`)]);
     }
     const held = PROVIDER_LIST.filter((p) => !providerEnabled(p.name));
     if (held.length) {
@@ -523,11 +793,13 @@ export function createBot() {
         Markup.button.callback(`⏳ ${held.map((p) => p.displayName).join(" & ")} — coming soon`, "soon:more"),
       ]);
     }
+    buttons.push([Markup.button.callback("🔌 Manage accounts", "settings:connections")]);
     buttons.push([Markup.button.callback("⬅️ Home", "nav:home")]);
 
+    const options = connectOptions();
     const intro =
       options.length > 0
-        ? `Pick a provider. The <b>Log in</b> buttons are the easy way — Tandem gets installed on your account with proper permissions.`
+        ? `Pick a provider. Log in is the easy way where available. If a provider already has an account, you'll choose whether to add another or replace one — nothing is overwritten silently.`
         : `One-tap <b>Log in</b> buttons appear here once the OAuth apps are configured (SETUP.md step 7).\n\n` +
           `For now, pick a provider below and <b>paste its token</b> — I'll verify it and store it encrypted.`;
 
@@ -537,25 +809,7 @@ export function createBot() {
     });
   });
 
-  bot.command("connections", async (ctx) => {
-    const user = await userFromCtx(ctx);
-    if (!user) return ctx.reply("I couldn't identify your Telegram account.");
-    const list = await listConnections(user.telegramUserId);
-    if (!list.length) {
-      return ctx.reply(
-        "🔌 No services connected yet.\n\nUse /connect to add GitHub, Vercel, Cloudflare or Render."
-      );
-    }
-    const how = (t: string) => (t === "app_install" ? "installed app" : t === "oauth" ? "login flow" : "token");
-    const lines = list.map((c) => {
-      const def = providerDef(c.provider);
-      return `${def?.icon ?? "🔌"} <b>${def?.displayName ?? c.provider}</b> — ${escapeHtml(c.identity ?? "connected")} via ${how(c.authType)} (since ${new Date(c.connectedAt).toLocaleDateString()})`;
-    });
-    return ctx.reply(`🔌 <b>Connected services</b>\n\n${lines.join("\n")}\n\n/permissions for the scopes Tandem holds.`, {
-      parse_mode: "HTML",
-      reply_markup: settingsKeyboard.reply_markup,
-    });
-  });
+  bot.command("connections", (ctx) => showConnections(ctx));
 
   bot.command("disconnect", async (ctx) => {
     const user = await userFromCtx(ctx);
@@ -565,21 +819,40 @@ export function createBot() {
     const list = await listConnections(user.telegramUserId);
 
     if (arg && providerDef(arg)) {
-      if (!list.some((c) => c.provider === arg)) {
-        return ctx.reply(`${providerDef(arg)?.icon ?? ""} ${arg} is not connected.`);
+      const accounts = list.filter((c) => c.provider === arg);
+      if (!accounts.length) {
+        return ctx.reply(`${providerDef(arg)?.icon ?? ""} ${providerDef(arg)?.displayName ?? arg} is not connected.`);
       }
-      return ctx.reply(`Really disconnect <b>${escapeHtml(arg)}</b>?`, {
+      // One account: confirm that named account. Several: never guess
+      // which one — make the user pick the exact account first.
+      if (accounts.length === 1) return confirmDisconnect(ctx, accounts[0], 0);
+      const buttons = accounts.map((c) => [
+        Markup.button.callback(
+          `🗑 ${c.active ? "●" : "○"} ${accountLabel(c)}${c.active ? " (active)" : ""}`.slice(0, 60),
+          `conn:disc:${c.provider}:${c.accountId}`
+        ),
+      ]);
+      buttons.push([Markup.button.callback("⬅️ Keep everything", "settings:connections")]);
+      return ctx.reply(
+        `Which ${providerDef(arg)?.displayName ?? arg} account should I disconnect? Only the one you pick is removed.`,
+        { reply_markup: Markup.inlineKeyboard(buttons).reply_markup }
+      );
+    }
+    if (arg) {
+      return ctx.reply(`Unknown provider "${escapeHtml(arg)}". Try /disconnect github or /disconnect vercel.`, {
         parse_mode: "HTML",
-        reply_markup: disconnectKeyboard(arg).reply_markup,
       });
     }
 
     if (!list.length) return ctx.reply("🔌 Nothing is connected — nothing to disconnect.");
     const buttons = list.map((c) => [
-      Markup.button.callback(`🗑 ${providerDef(c.provider)?.displayName ?? c.provider}`, `disconnect:${c.provider}`),
+      Markup.button.callback(
+        `🗑 ${providerDef(c.provider)?.icon ?? "🔌"} ${providerDef(c.provider)?.displayName ?? c.provider} ${c.active ? "●" : "○"} ${accountLabel(c)}`.slice(0, 60),
+        `conn:disc:${c.provider}:${c.accountId}`
+      ),
     ]);
-    buttons.push([Markup.button.callback("⬅️ Keep everything", "flow:cancel")]);
-    return ctx.reply("Which service should I disconnect?", {
+    buttons.push([Markup.button.callback("⬅️ Keep everything", "settings:connections")]);
+    return ctx.reply("Which account should I disconnect? Only the one you pick is removed.", {
       reply_markup: Markup.inlineKeyboard(buttons).reply_markup,
     });
   });
@@ -604,10 +877,8 @@ export function createBot() {
   bot.action("nav:home", (ctx) => showHome(ctx, true));
   bot.action("welcome:back", (ctx) => showHome(ctx, true));
   bot.action("welcome:get_started", (ctx) => showHome(ctx, true));
-  bot.action("nav:github", (ctx) =>
-    editScreen(ctx, "🐙 <b>GitHub</b>\n\nRepositories, pull requests, issues and Actions. Or type \"list my repos\".", githubKeyboard));
-  bot.action("nav:vercel", (ctx) =>
-    editScreen(ctx, "▲ <b>Vercel</b>\n\nProjects and production deployments. Or type \"deploy my-app\".", vercelKeyboard));
+  bot.action("nav:github", (ctx) => showProvider(ctx, "github", true));
+  bot.action("nav:vercel", (ctx) => showProvider(ctx, "vercel", true));
   bot.action("nav:ship", (ctx) =>
     editScreen(ctx, "🚀 <b>Ship</b>\n\nWorkflows show a full plan and ask before creating anything.", shipKeyboard));
   bot.action("nav:settings", (ctx) =>
@@ -615,11 +886,24 @@ export function createBot() {
   bot.action("nav:activity", (ctx) => cmdActivity(ctx, []));
 
   bot.action("welcome:connect", async (ctx) => {
-    const enabled = PROVIDER_LIST.filter((p) => providerEnabled(p.name)).map((p) => ({
-      name: p.name,
-      label: `${p.icon} ${p.displayName}`,
-    }));
-    return editScreen(ctx, "🔌 <b>Connect a service</b>\n\nPick one. Log in is the easy way where available.", connectKeyboard(enabled));
+    const user = await userFromCtx(ctx);
+    const conns = user ? await listConnections(user.telegramUserId) : [];
+    const enabled = PROVIDER_LIST.filter((p) => providerEnabled(p.name)).map((p) => {
+      const accounts = conns.filter((c) => c.provider === p.name);
+      const active = accounts.find((c) => c.active) ?? accounts[0];
+      return {
+        name: p.name,
+        label: active
+          ? `${p.icon} ${p.displayName} — ● ${accountLabel(active)}${accounts.length > 1 ? ` (+${accounts.length - 1} more)` : ""}`.slice(0, 60)
+          : `${p.icon} ${p.displayName}`,
+      };
+    });
+    return editScreen(
+      ctx,
+      "🔌 <b>Connect a service</b>\n\nPick one. Log in is the easy way where available. " +
+        "A provider that already has an account asks first: add another, or replace one.",
+      connectKeyboard(enabled)
+    );
   });
 
   bot.action("welcome:commands", (ctx) => editScreen(ctx, helpText(), Markup.inlineKeyboard([[Markup.button.callback("⬅️ Home", "nav:home")]])));
@@ -653,34 +937,171 @@ export function createBot() {
     if (!ran) return ctx.reply("That confirmation expired or belongs to another user. Run the command again.");
   });
 
+  // ── Multi-account actions ─────────────────────────────────────────
+  // Callback shapes (all well under Telegram's 64-byte limit):
+  //   conn:switch:<provider>:<accountId>[:p]  make active (:p = back to provider screen)
+  //   conn:add:<provider>                     add another account
+  //   conn:mode:add:<provider>                choice: add
+  //   conn:mode:replace:<provider>:<accountId> choice: replace that account
+  //   conn:disc:<provider>:<accountId>        disconnect confirmation
+  //   conn:discyes:<provider>:<accountId>     disconnect that account only
+
+  bot.action(/^conn:switch:([a-z_]+):([A-Za-z0-9_-]+)(?::(p))?$/, async (ctx) => {
+    const provider = (ctx.match?.[1] ?? "").toLowerCase();
+    const accountId = ctx.match?.[2] ?? "";
+    const backToProvider = ctx.match?.[3] === "p";
+    const user = await userFromCtx(ctx);
+    if (!user) return ctx.reply("I couldn't identify your Telegram account.");
+    const switched = await setActiveAccount(user.telegramUserId, provider, accountId);
+    if (!switched) {
+      return showConnections(ctx, true, "⚠️ That account is no longer connected. Nothing was changed.");
+    }
+    await logActivity(
+      user.telegramUserId,
+      provider,
+      "account_switched",
+      `${provider}:${accountLabel(switched)}`
+    );
+    const notice = `✅ Active ${providerDef(provider)?.displayName ?? provider} account: <b>${escapeHtml(accountLabel(switched))}</b>`;
+    return backToProvider
+      ? showProvider(ctx, provider, true, notice)
+      : showConnections(ctx, true, notice);
+  });
+
+  bot.action(/^conn:add:([a-z_]+)$/, async (ctx) => {
+    const provider = (ctx.match?.[1] ?? "").toLowerCase();
+    return startConnect(ctx, provider, { mode: "add" });
+  });
+
+  bot.action(/^conn:mode:add:([a-z_]+)$/, async (ctx) => {
+    const provider = (ctx.match?.[1] ?? "").toLowerCase();
+    return startConnect(ctx, provider, { mode: "add" });
+  });
+
+  bot.action(/^conn:mode:replace:([a-z_]+):([A-Za-z0-9_-]+)$/, async (ctx) => {
+    const provider = (ctx.match?.[1] ?? "").toLowerCase();
+    const accountId = ctx.match?.[2] ?? "";
+    return startConnect(ctx, provider, { mode: "replace", accountId });
+  });
+
+  bot.action(/^conn:disc:([a-z_]+):([A-Za-z0-9_-]+)$/, async (ctx) => {
+    const provider = (ctx.match?.[1] ?? "").toLowerCase();
+    const accountId = ctx.match?.[2] ?? "";
+    const user = await userFromCtx(ctx);
+    if (!user) return ctx.reply("I couldn't identify your Telegram account.");
+    const accounts = await listConnections(user.telegramUserId, provider);
+    const conn = accounts.find((c) => c.accountId === accountId);
+    if (!conn) return showConnections(ctx, true, "⚠️ That account is already disconnected.");
+    return confirmDisconnect(ctx, conn, accounts.length - 1);
+  });
+
+  const doDisconnect = async (ctx: Context, provider: string, accountId: string) => {
+    const user = await userFromCtx(ctx);
+    if (!user) return ctx.reply("I couldn't identify your Telegram account.");
+    const removed = await removeConnection(user.telegramUserId, provider, accountId);
+    if (!removed) return showConnections(ctx, true, "⚠️ That account is already disconnected.");
+    // Only a pending token paste for this provider dies with it; other
+    // pending flows (env value, type-to-confirm) are unrelated.
+    const pending = await getPending(user.telegramUserId).catch(() => undefined);
+    if (pending?.kind === `token:${provider}`) await clearPending(user.telegramUserId);
+    await logActivity(
+      user.telegramUserId,
+      provider,
+      "disconnected",
+      `${provider}:${accountLabel(removed)}`
+    );
+    const remaining = await listConnections(user.telegramUserId, provider);
+    const active = remaining.find((c) => c.active) ?? remaining[0];
+    const name = providerDef(provider)?.displayName ?? provider;
+    return editScreen(
+      ctx,
+      `🗑 ${escapeHtml(name)} account <b>${escapeHtml(accountLabel(removed))}</b> disconnected.` +
+        (active
+          ? `\n\n● Active ${escapeHtml(name)} account is now <b>${escapeHtml(accountLabel(active))}</b>.`
+          : `\n\nNo ${escapeHtml(name)} account is connected now.`),
+      Markup.inlineKeyboard([
+        [
+          Markup.button.callback(
+            remaining.length ? "➕ Add another account" : "🔌 Connect again",
+            remaining.length ? `conn:add:${provider}` : `connect:${provider}`
+          ),
+          Markup.button.callback("🔌 Connections", "settings:connections"),
+        ],
+        [Markup.button.callback("🏠 Home", "nav:home")],
+      ])
+    );
+  };
+
+  bot.action(/^conn:discyes:([a-z_]+):([A-Za-z0-9_-]+)$/, async (ctx) => {
+    const provider = (ctx.match?.[1] ?? "").toLowerCase();
+    const accountId = ctx.match?.[2] ?? "";
+    return doDisconnect(ctx, provider, accountId);
+  });
+
+  // Legacy replace button (old messages): it used to delete the
+  // connection first. Now replace only overwrites on a successful
+  // reconnect, and with several accounts the user picks which one.
   bot.action(/^replace:([a-z_]+)$/, async (ctx) => {
     const provider = (ctx.match?.[1] ?? "").toLowerCase();
     const user = await userFromCtx(ctx);
     if (!user || !providerDef(provider)) return ctx.reply("Unknown provider.");
-    await removeConnection(user.telegramUserId, provider);
-    await logActivity(user.telegramUserId, provider, "disconnected", "replace");
-    (ctx as unknown as { _replace?: boolean })._replace = true;
+    const accounts = await listConnections(user.telegramUserId, provider);
+    if (accounts.length === 1) {
+      return startConnect(ctx, provider, { mode: "replace", accountId: accounts[0].accountId });
+    }
     return startConnect(ctx, provider);
   });
 
-  bot.action(/^paste:([a-z_]+)$/, async (ctx) => {
+  // Token paste. The callback carries the add/replace binding chosen
+  // earlier; a legacy paste:<provider> button with accounts present goes
+  // back to the explicit choice instead of arming an unbound paste.
+  bot.action(/^paste:([a-z_]+)(?::(add|replace)(?::([A-Za-z0-9_-]+))?)?$/, async (ctx) => {
     const provider = (ctx.match?.[1] ?? "").toLowerCase();
+    const mode = ctx.match?.[2] as "add" | "replace" | undefined;
+    const accountId = ctx.match?.[3];
     const def = providerDef(provider);
     const user = await userFromCtx(ctx);
     if (!def || !user || !providerEnabled(provider)) return ctx.reply("That connect flow is not available.");
-    await setPending(user.telegramUserId, { kind: `token:${provider}`, startedAt: new Date().toISOString() });
+    const accounts = await listConnections(user.telegramUserId, provider);
+    if (!mode && accounts.length > 0) return startConnect(ctx, provider);
+    if (mode === "replace" && !accounts.some((c) => c.accountId === accountId)) {
+      return showConnections(ctx, true, "⚠️ That account is no longer connected, so there is nothing to replace.");
+    }
+    const target = mode === "replace" ? accounts.find((c) => c.accountId === accountId) : undefined;
+    await setPending(user.telegramUserId, {
+      kind: `token:${provider}`,
+      startedAt: new Date().toISOString(),
+      data: { mode: mode ?? "add", accountId: target?.accountId, label: target ? accountLabel(target) : undefined },
+    });
     return ctx.reply(
-      `🔑 <b>Waiting for your ${def.displayName} token.</b>\n\n${escapeHtml(def.tokenHelp)}\n\n` +
+      `🔑 <b>Waiting for your ${def.displayName} token.</b>\n\n` +
+        (target
+          ? `This replaces account <b>${escapeHtml(accountLabel(target))}</b> only; your other accounts stay untouched.\n\n`
+          : accounts.length > 0
+            ? `This adds a new account; your existing ${accounts.length === 1 ? "account stays" : "accounts stay"} connected.\n\n`
+            : "") +
+        `${escapeHtml(def.tokenHelp)}\n\n` +
         `Paste it as your next message. I will delete that message and store it encrypted. ` +
         `Expires in 10 minutes. /cancel to stop.`,
       { parse_mode: "HTML", reply_markup: cancelFlowKeyboard().reply_markup }
     );
   });
 
+  // Legacy disconnect buttons (old messages) named only the provider.
+  // Honour them only when that still identifies exactly one account;
+  // otherwise the user picks the account explicitly.
   bot.action(/^disconnect:([a-z]+)$/, async (ctx) => {
     const provider = (ctx.match?.[1] ?? "").toLowerCase();
-    if (!providerDef(provider)) return ctx.reply("Unknown provider.");
-    return editScreen(ctx, `Really disconnect <b>${escapeHtml(provider)}</b>?`, disconnectKeyboard(provider));
+    const user = await userFromCtx(ctx);
+    if (!user || !providerDef(provider)) return ctx.reply("Unknown provider.");
+    const accounts = await listConnections(user.telegramUserId, provider);
+    if (!accounts.length) return showConnections(ctx, true, `⚠️ ${providerDef(provider)?.displayName ?? provider} is not connected.`);
+    if (accounts.length === 1) return confirmDisconnect(ctx, accounts[0], 0);
+    return showConnections(
+      ctx,
+      true,
+      `Which ${providerDef(provider)?.displayName ?? provider} account? Tap 🗑 next to the exact one to disconnect.`
+    );
   });
 
   bot.action(/^connect:([a-z_]+)$/, async (ctx) => {
@@ -692,19 +1113,19 @@ export function createBot() {
     const provider = (ctx.match?.[1] ?? "").toLowerCase();
     const user = await userFromCtx(ctx);
     if (!user) return ctx.reply("I couldn't identify your Telegram account.");
-    const existing = await listConnections(user.telegramUserId);
-    if (!existing.some((c) => c.provider === provider))
+    const accounts = await listConnections(user.telegramUserId, provider);
+    if (!accounts.length)
       return ctx.reply(`${providerDef(provider)?.displayName ?? provider} is not connected.`);
-    await removeConnection(user.telegramUserId, provider);
-    await clearPending(user.telegramUserId);
-    await logActivity(user.telegramUserId, provider, "disconnected");
-    return editScreen(
-      ctx,
-      `🗑 ${providerDef(provider)?.displayName ?? provider} disconnected.`,
-      Markup.inlineKeyboard([
-        [Markup.button.callback("🔌 Connect again", `connect:${provider}`), Markup.button.callback("🏠 Home", "nav:home")],
-      ])
-    );
+    if (accounts.length > 1) {
+      // The old confirmation never named an account, so it cannot pick
+      // one now that several exist.
+      return showConnections(
+        ctx,
+        true,
+        `That button predates multiple accounts. Tap 🗑 next to the exact ${providerDef(provider)?.displayName ?? provider} account to disconnect.`
+      );
+    }
+    return doDisconnect(ctx, provider, accounts[0].accountId);
   });
 
   bot.action("github:repos", (ctx) => cmdRepos(ctx, []));
@@ -739,41 +1160,21 @@ export function createBot() {
       settingsKeyboard
     );
   });
-  bot.action("settings:connections", async (ctx) => {
-    const user = await userFromCtx(ctx);
-    const list = user ? await listConnections(user.telegramUserId) : [];
-    return editScreen(
-      ctx,
-      list.length
-        ? `🔌 <b>Connected</b>\n\n${list.map((c) => `${providerDef(c.provider)?.icon ?? "🔌"} ${providerDef(c.provider)?.displayName ?? c.provider}${c.identity ? ` as ${escapeHtml(c.identity)}` : ""}`).join("\n")}\n\n/disconnect to remove one.`
-        : "🔌 Nothing connected yet.",
-      Markup.inlineKeyboard([
-        [Markup.button.callback("🔌 Connect a service", "welcome:connect")],
-        [Markup.button.callback("⬅️ Home", "nav:home")],
-      ])
-    );
-  });
+  bot.action("settings:connections", (ctx) => showConnections(ctx, true));
   bot.action("settings:status", (ctx) => sendStatus(ctx));
   bot.action("settings:notifications", (ctx) =>
     ctx.reply("🔔 Notifications and digest are off by default. /notifications on|off and /digest on|off control them. Watched repos also need /watch plus /alerts."));
 
   // ── Reply-keyboard menu buttons ───────────────────────────────────
-  bot.hears("🐙 GitHub", (ctx) => ctx.reply("🐙 <b>GitHub</b>", { parse_mode: "HTML", reply_markup: githubKeyboard.reply_markup }));
-  bot.hears("▲ Vercel", (ctx) => ctx.reply("▲ <b>Vercel</b>", { parse_mode: "HTML", reply_markup: vercelKeyboard.reply_markup }));
+  bot.hears("🐙 GitHub", (ctx) => showProvider(ctx, "github"));
+  bot.hears("▲ Vercel", (ctx) => showProvider(ctx, "vercel"));
   bot.hears("🚀 Ship", (ctx) => ctx.reply("🚀 <b>Ship</b>\n\nWorkflows show a full plan and ask first.", { parse_mode: "HTML", reply_markup: shipKeyboard.reply_markup }));
   bot.hears("📊 Activity", (ctx) => cmdActivity(ctx, []));
-  bot.hears("🔌 Connections", async (ctx) => {
-    const user = await userFromCtx(ctx);
-    const list = user ? await listConnections(user.telegramUserId) : [];
-    return ctx.reply(
-      list.length ? `🔌 Connected: ${list.map((c) => c.provider).join(", ")}. /connections for details.` : "🔌 Nothing connected yet. /connect to add one.",
-      { reply_markup: Markup.inlineKeyboard([[Markup.button.callback("🔌 Connect a service", "welcome:connect")]]).reply_markup }
-    );
-  });
+  bot.hears("🔌 Connections", (ctx) => showConnections(ctx));
   bot.hears("⚙️ Settings", (ctx) => ctx.reply("⚙️ <b>Settings</b>", { parse_mode: "HTML", reply_markup: settingsKeyboard.reply_markup }));
   // Old reply keyboards still on phones map to the new screens.
-  bot.hears("🚀 Create", (ctx) => ctx.reply("🐙 <b>GitHub</b>", { parse_mode: "HTML", reply_markup: githubKeyboard.reply_markup }));
-  bot.hears("☁️ Deployments", (ctx) => ctx.reply("▲ <b>Vercel</b>", { parse_mode: "HTML", reply_markup: vercelKeyboard.reply_markup }));
+  bot.hears("🚀 Create", (ctx) => showProvider(ctx, "github"));
+  bot.hears("☁️ Deployments", (ctx) => showProvider(ctx, "vercel"));
   bot.hears("🌐 Infrastructure", (ctx) =>
     providerEnabled("cloudflare") ? cmdZones(ctx) : comingSoon(ctx, "Cloudflare"));
 
@@ -871,10 +1272,19 @@ export function createBot() {
     }
 
     // Token intake: a pending connect flow is waiting for this message.
+    // The pending data carries the add/replace binding the user chose;
+    // the token is saved into exactly that slot, never a guessed one.
     if (pending?.kind?.startsWith("token:")) {
       const provider = pending.kind.slice("token:".length);
       const def = providerDef(provider);
       const token = text.trim();
+      const pendingData = (pending.data ?? {}) as {
+        mode?: string;
+        accountId?: string;
+        label?: string;
+      };
+      const mode: "add" | "replace" = pendingData.mode === "replace" ? "replace" : "add";
+      const accountId = pendingData.accountId ? String(pendingData.accountId) : undefined;
 
       if (!providerEnabled(provider)) {
         await clearPending(user.telegramUserId);
@@ -893,6 +1303,19 @@ export function createBot() {
         );
       }
 
+      // A replace target that vanished while the user fetched a token
+      // must not turn into an add or overwrite a different account.
+      if (mode === "replace") {
+        const accounts = await listConnections(user.telegramUserId, provider);
+        if (!accountId || !accounts.some((c) => c.accountId === accountId)) {
+          await clearPending(user.telegramUserId);
+          return ctx.reply(
+            `⚠️ The ${def?.displayName ?? provider} account you were replacing is no longer connected, so I did not save that token. ` +
+              `Your token message was deleted. Run /connect ${provider} to choose again.`
+          );
+        }
+      }
+
       const result = await validateToken(provider, token);
       if (!result.ok) {
         const tries = (pending.tries ?? 0) + 1;
@@ -909,13 +1332,27 @@ export function createBot() {
         );
       }
 
-      await saveConnection(user.telegramUserId, provider, token, result.identity);
+      const saved = await saveConnection(user.telegramUserId, provider, token, result.identity, "pat", {
+        mode,
+        accountId: mode === "replace" ? accountId : undefined,
+      });
       await clearPending(user.telegramUserId);
-      await logActivity(user.telegramUserId, provider, "connected", result.identity ?? undefined);
+      // Audit detail is provider + account label only, never the token.
+      await logActivity(
+        user.telegramUserId,
+        provider,
+        "connected",
+        `${provider}:${accountLabel(saved)}`
+      );
+      const total = (await listConnections(user.telegramUserId, provider)).length;
       return ctx.reply(
         `${def?.icon ?? "🔌"} <b>${def?.displayName ?? provider} connected!</b>\n\n` +
-          `Account: ${escapeHtml(result.identity ?? "verified")}\n` +
-          `Token message deleted, credential encrypted in the vault.` +
+          `Account: <b>${escapeHtml(accountLabel(saved))}</b> (now active)` +
+          (mode === "replace" && pendingData.label && pendingData.label !== accountLabel(saved)
+            ? `\nReplaced: ${escapeHtml(pendingData.label)}`
+            : "") +
+          (total > 1 ? `\n${total} ${def?.displayName ?? provider} accounts connected in total.` : "") +
+          `\nToken message deleted, credential encrypted in the vault.` +
           (result.warning ? `\n\n⚠️ ${escapeHtml(result.warning)}` : "") +
           `\n\nWhat next?`,
         { parse_mode: "HTML", reply_markup: connectDoneKeyboard(provider).reply_markup }
@@ -964,6 +1401,21 @@ export function createBot() {
         promote: cmdPromote,
         "deployment-cancel": cmdDeploymentCancel,
         "project-delete": cmdProjectDelete,
+        notifications: cmdNotifications,
+        digest: cmdDigest,
+        watch: cmdWatch,
+        unwatch: cmdUnwatch,
+        alerts: (ctx) => cmdAlerts(ctx, []),
+        env: cmdEnv,
+        domains: cmdDomains,
+        connections: (ctx) => showConnections(ctx),
+        accounts: (ctx) => showConnections(ctx),
+        "account-use": cmdAccountUse,
+        workers: (ctx, args) => (providerEnabled("cloudflare") ? cmdWorkers(ctx, args) : comingSoon(ctx, "Cloudflare")),
+        scale: (ctx, args) => (providerEnabled("render") ? cmdScale(ctx, args) : comingSoon(ctx, "Render")),
+        suspend: (ctx, args) => (providerEnabled("render") ? cmdSuspend(ctx, args) : comingSoon(ctx, "Render")),
+        resume: (ctx, args) => (providerEnabled("render") ? cmdResume(ctx, args) : comingSoon(ctx, "Render")),
+        "service-logs": (ctx, args) => (providerEnabled("render") ? cmdServiceLogs(ctx, args) : comingSoon(ctx, "Render")),
       };
       const fn = dispatch[parsed.command];
       if (fn && parsed.requiresConfirm) {

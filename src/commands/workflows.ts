@@ -19,20 +19,42 @@ import {
 } from "../workflows.js";
 import { getConnection, type AuthType, type Task } from "../store.js";
 import { providerEnabled } from "../config.js";
-import { escapeHtml, userFromCtx, formatError, parseArgs, askConfirmAction, registerConfirmAction } from "./shared.js";
+import {
+  escapeHtml,
+  userFromCtx,
+  formatError,
+  parseArgs,
+  askConfirmAction,
+  registerConfirmAction,
+  verifyAccountBinding,
+  type AccountBinding,
+} from "./shared.js";
 
 function argsOf(ctx: Context): string[] {
   const text = ctx.message && "text" in ctx.message ? ctx.message.text : "";
   return parseArgs(text).slice(1);
 }
 
-async function makeCtx(userId: number, args: string[]): Promise<WorkflowCtx> {
+type Accounts = Record<string, { accountId: string; label: string }>;
+
+async function makeCtx(userId: number, args: string[], accounts?: Accounts): Promise<WorkflowCtx> {
   return {
     userId,
     args,
-    conn: async (provider: string) => {
-      const c = await getConnection(userId, provider);
-      return c ? { authType: c.authType as AuthType, token: c.token, identity: c.identity } : null;
+    accounts,
+    conn: async (provider: string, accountId?: string) => {
+      const c = await getConnection(userId, provider, accountId);
+      return c
+        ? {
+            authType: c.authType as AuthType,
+            token: c.token,
+            identity: c.identity,
+            accountId: c.accountId,
+            label: c.label,
+            teamId: c.teamId,
+            teamSlug: c.teamSlug,
+          }
+        : null;
     },
     note: () => {},
     state: {},
@@ -40,7 +62,24 @@ async function makeCtx(userId: number, args: string[]): Promise<WorkflowCtx> {
   };
 }
 
-async function runAndRender(ctx: Context, workflowId: string, args: string[], confirmed = false) {
+/** Active account per required provider, for prompts and re-checks. */
+async function activeAccounts(userId: number, providers: string[]): Promise<Accounts> {
+  const out: Accounts = {};
+  for (const provider of providers) {
+    const c = await getConnection(userId, provider);
+    if (c) out[provider] = { accountId: c.accountId, label: c.label };
+  }
+  return out;
+}
+
+function accountLines(accounts: Accounts): string {
+  const lines = Object.entries(accounts).map(
+    ([provider, a]) => `Account: <b>${escapeHtml(a.label)}</b> (${escapeHtml(provider)})`
+  );
+  return lines.length ? `\n${lines.join("\n")}` : "";
+}
+
+async function runAndRender(ctx: Context, workflowId: string, args: string[], confirmed = false, accounts?: Accounts) {
   const user = await userFromCtx(ctx);
   if (!user) return;
   const wf = findWorkflow(workflowId);
@@ -64,7 +103,7 @@ async function runAndRender(ctx: Context, workflowId: string, args: string[], co
   };
 
   try {
-    const wctx = await makeCtx(user.telegramUserId, args);
+    const wctx = await makeCtx(user.telegramUserId, args, accounts ?? (await activeAccounts(user.telegramUserId, wf.requires)));
     // The persisted confirmation already consumed the destructive bucket.
     const task = await runWorkflow(wf, wctx, render, { skipRateLimit: confirmed && wf.mutating });
     await render(task);
@@ -77,7 +116,7 @@ async function runAndRender(ctx: Context, workflowId: string, args: string[], co
 async function unavailableReason(userId: number, wf: Workflow): Promise<string | null> {
   const heldBack = wf.requires.filter((p) => !providerEnabled(p));
   if (heldBack.length) {
-    return `${heldBack.join(", ")} support is coming soon, so ${wf.id} cannot run yet`;
+    return `${heldBack.join(", ")} is switched off on this deployment (ENABLE_${heldBack[0].toUpperCase()}=true), so ${wf.id} cannot run yet`;
   }
   const missing: string[] = [];
   for (const provider of wf.requires) {
@@ -95,8 +134,15 @@ export async function cmdWorkflows(ctx: Context) {
     if (w.mutating && user) {
       const reason = await unavailableReason(user.telegramUserId, w);
       if (reason) suffix = ` ⏳ <i>unavailable: ${escapeHtml(reason)}</i>`;
+      else {
+        const accounts = await activeAccounts(user.telegramUserId, w.requires);
+        const labels = Object.entries(accounts)
+          .map(([provider, a]) => `${provider}/${a.label}`)
+          .join(", ");
+        if (labels) suffix = ` <i>active accounts: ${escapeHtml(labels)}</i>`;
+      }
     } else if (w.id === "site-launch") {
-      suffix = ` ⏳ <i>needs Cloudflare enabled and connected</i>`;
+      suffix = ` ⏳ <i>needs Cloudflare enabled (ENABLE_CLOUDFLARE=true) and connected</i>`;
     }
     lines.push(
       `${w.icon} <b>${escapeHtml(w.id)}</b>${w.argsHint ? ` ${escapeHtml(w.argsHint)}` : ""} — ${escapeHtml(w.description)}${suffix}`
@@ -148,12 +194,20 @@ export async function cmdRun(ctx: Context, args: string[]) {
   }
 
   const plan = workflowPlan(wf.id, check.args);
+  // Bind the confirmation to the active account of every required
+  // provider; execution re-checks all of them (see handler below).
+  const accounts = await activeAccounts(user.telegramUserId, wf.requires);
+  const first = wf.requires[0];
   await askConfirmAction(ctx, {
     kind: "workflow.run",
-    args: { workflowId: wf.id, args: check.args },
+    args: { workflowId: wf.id, args: check.args, accounts },
+    provider: first,
+    accountId: first ? accounts[first]?.accountId : undefined,
+    accountLabel: first ? accounts[first]?.label : undefined,
     question:
       `<b>${wf.icon} ${escapeHtml(wf.name)}</b> will:\n` +
       plan.map((line) => escapeHtml(line)).join("\n") +
+      accountLines(accounts) +
       `\n\nRun it?`,
     yesLabel: `🚀 Yes, run ${wf.id}`,
   });
@@ -178,7 +232,30 @@ registerConfirmAction("workflow.run", async (ctx, args) => {
     await ctx.reply(`⚠️ ${check.errors.map(escapeHtml).join("; ")}. Nothing was created.`, { parse_mode: "HTML" });
     return;
   }
-  await runAndRender(ctx, wf.id, check.args, true);
+  // Re-check every account this run was confirmed against. The
+  // descriptor binding covered the first provider; the rest ride in
+  // args.accounts and are verified here, before anything is created.
+  const user = await userFromCtx(ctx);
+  if (!user) return;
+  const rawAccounts =
+    args.accounts && typeof args.accounts === "object" ? (args.accounts as Record<string, unknown>) : {};
+  const accounts: Accounts = {};
+  for (const provider of wf.requires) {
+    const entry = rawAccounts[provider] as { accountId?: unknown; label?: unknown } | undefined;
+    if (!entry || typeof entry.accountId !== "string") continue; // legacy confirmation
+    const binding: AccountBinding = {
+      provider,
+      accountId: entry.accountId,
+      accountLabel: typeof entry.label === "string" ? entry.label : undefined,
+    };
+    const verdict = await verifyAccountBinding(user.telegramUserId, binding);
+    if (!verdict.ok) {
+      await ctx.reply(`${verdict.message}\nNothing was created.`, { parse_mode: "HTML" });
+      return;
+    }
+    accounts[provider] = { accountId: entry.accountId, label: binding.accountLabel ?? entry.accountId };
+  }
+  await runAndRender(ctx, wf.id, check.args, true, accounts);
 });
 
 export function register(bot: Telegraf) {

@@ -35,6 +35,8 @@ export interface NlpResult {
   heldBackProvider?: "cloudflare" | "render";
   /** True when heldBackProvider is currently disabled. */
   comingSoon?: boolean;
+  /** Action registry name (src/actions.ts) this phrase maps to, when known. */
+  action?: string;
 }
 
 interface Rule {
@@ -47,17 +49,19 @@ function heldBack(
   command: string,
   args: string[],
   echo: string,
-  requiresConfirm = false
+  requiresConfirm = false,
+  action?: string
 ): NlpResult {
   const enabled = providerEnabled(provider);
   return {
     command,
     args,
     confidence: "exact",
-    echo: enabled ? echo : `${provider === "cloudflare" ? "Cloudflare" : "Render"} support is coming soon (${echo})`,
+    echo: enabled ? echo : `${provider === "cloudflare" ? "Cloudflare" : "Render"} is switched off on this deployment (${echo})`,
     heldBackProvider: provider,
     comingSoon: !enabled,
     ...(requiresConfirm ? { requiresConfirm: true } : {}),
+    ...(action ? { action } : {}),
   };
 }
 
@@ -74,6 +78,159 @@ const RULES: Rule[] = [
     re: /^(?:run|start|execute)?\s*(?:the\s+)?morning\s+brief$/i,
     build: () => ({ command: "run", args: ["morning"], confidence: "exact", echo: "run the morning brief workflow" }),
   },
+  // ── Phase 2: preview deploys, accounts, notifications, workers,
+  // Render scale/suspend. Destructive ones keep confirmation: either
+  // the handler confirms (preview deploy, watch, unwatch) or the
+  // dispatcher must (scale/suspend/resume/worker deploy/account switch
+  // are flagged requiresConfirm). Preview is its own command so it can
+  // never fall through to a production deploy.
+  {
+    re: /^(?:preview\s+deploy|deploy\s+(?:a\s+)?preview(?:\s+of)?)\s+(?:my\s+)?([\w./-]+)(?:\s+(?:from\s+branch|from|branch)\s+([\w./-]+))?$/i,
+    build: (m) => ({
+      command: "deploy",
+      args: [m[1], "preview", m[2] ?? "main"],
+      confidence: "exact",
+      echo: `deploy a preview of ${m[1]} from branch ${m[2] ?? "main (default)"} (not production; will ask to confirm)`,
+      action: "vercel.preview_deploy",
+    }),
+  },
+  {
+    re: /^deploy\s+(?:my\s+)?([\w./-]+)\s+to\s+preview(?:\s+(?:from\s+branch|from|branch)\s+([\w./-]+))?$/i,
+    build: (m) => ({
+      command: "deploy",
+      args: [m[1], "preview", m[2] ?? "main"],
+      confidence: "exact",
+      echo: `deploy a preview of ${m[1]} from branch ${m[2] ?? "main (default)"} (not production; will ask to confirm)`,
+      action: "vercel.preview_deploy",
+    }),
+  },
+  {
+    re: /^(?:turn\s+)?notifications?\s+(on|off)$/i,
+    build: (m) => ({
+      command: "notifications",
+      args: [m[1].toLowerCase()],
+      confidence: "exact",
+      echo: `turn notifications ${m[1].toLowerCase()}`,
+      action: "tandem.notifications",
+    }),
+  },
+  {
+    re: /^(?:are\s+)?notifications?\s+(?:on|off|enabled|muted)\??$/i,
+    build: () => ({ command: "notifications", args: [], confidence: "exact", echo: "show notification settings", action: "tandem.notifications" }),
+  },
+  {
+    re: /^(?:turn\s+)?(?:daily\s+)?digest\s+(on|off)$/i,
+    build: (m) => ({
+      command: "digest",
+      args: [m[1].toLowerCase()],
+      confidence: "exact",
+      echo: `turn the daily digest ${m[1].toLowerCase()}`,
+      action: "tandem.digest",
+    }),
+  },
+  {
+    re: /^(?:show|list|get|my)\s+(?:my\s+)?(?:connected\s+)?(?:accounts|connections)$/i,
+    build: () => ({ command: "connections", args: [], confidence: "exact", echo: "list your connected accounts", action: "tandem.connections" }),
+  },
+  {
+    re: /^(?:show|list|get)\s+(?:my\s+)?(github|vercel|cloudflare|render)\s+accounts?$/i,
+    build: (m) => ({
+      command: "accounts",
+      args: [m[1].toLowerCase()],
+      confidence: "exact",
+      echo: `list your ${m[1].toLowerCase()} accounts`,
+      action: "tandem.accounts",
+    }),
+  },
+  {
+    re: /^(?:switch|use|activate|make active)\s+(?:my\s+)?(github|vercel|cloudflare|render)\s+account\s+(?:to\s+)?(@?[\w.-]+)$/i,
+    build: (m) => ({
+      command: "account-use",
+      args: [m[1].toLowerCase(), m[2]],
+      confidence: "exact",
+      echo: `switch the active ${m[1].toLowerCase()} account to ${m[2]} (will ask to confirm)`,
+      requiresConfirm: true,
+      action: "tandem.account_use",
+    }),
+  },
+  {
+    re: /^watch\s+([\w.-]+\/[\w.-]+)(?:\s+for\s+([\w\s]+))?$/i,
+    build: (m) => ({
+      command: "watch",
+      args: [m[1], ...(m[2] ? m[2].trim().split(/\s+/) : [])],
+      confidence: "exact",
+      echo: `watch ${m[1]}${m[2] ? ` for ${m[2].trim()}` : ""} (will ask to confirm)`,
+      action: "tandem.watch",
+    }),
+  },
+  {
+    re: /^(?:unwatch|stop watching)\s+([\w.-]+\/[\w.-]+)$/i,
+    build: (m) => ({
+      command: "unwatch",
+      args: [m[1]],
+      confidence: "exact",
+      echo: `stop watching ${m[1]} (will ask to confirm)`,
+      action: "tandem.unwatch",
+    }),
+  },
+  {
+    re: /^(?:show|list|get|my)\s+(?:my\s+)?alerts?$/i,
+    build: () => ({ command: "alerts", args: [], confidence: "exact", echo: "show your alert rules", action: "tandem.alerts" }),
+  },
+  {
+    re: /^(?:show|list|get|my)\s+(?:my\s+)?(?:cloudflare\s+)?workers?$/i,
+    build: () => heldBack("cloudflare", "workers", [], "list your Cloudflare Workers", false, "cloudflare.workers"),
+  },
+  {
+    re: /^scale\s+(?:the\s+)?(?:service\s+)?([\w-]+)\s+to\s+(\d+)(?:\s+instances?)?$/i,
+    build: (m) =>
+      heldBack(
+        "render",
+        "scale",
+        [m[1], m[2]],
+        `scale service ${m[1]} to ${m[2]} instance(s) (can change cost; will ask to confirm)`,
+        true,
+        "render.service_scale"
+      ),
+  },
+  {
+    re: /^(suspend|resume)\s+(?:the\s+)?(?:service\s+)?(?!(?:service|the|it)$)([\w-]+)$/i,
+    build: (m) => {
+      const verb = m[1].toLowerCase();
+      return heldBack(
+        "render",
+        verb,
+        [m[2]],
+        `${verb} service ${m[2]} (will ask to confirm)`,
+        true,
+        `render.service_${verb}`
+      );
+    },
+  },
+  {
+    re: /^(?:show|get)\s+(?:render\s+)?logs\s+for\s+(?:service\s+)?([\w-]+)$/i,
+    build: (m) => heldBack("render", "service-logs", [m[1]], `show Render logs for ${m[1]}`, false, "render.service_logs"),
+  },
+  {
+    re: /^(?:show|list|get)\s+(?:env(?:ironment)?\s*(?:vars|variables)?)\s+for\s+([\w.-]+)$/i,
+    build: (m) => ({
+      command: "env",
+      args: [m[1]],
+      confidence: "exact",
+      echo: `list env var keys for ${m[1]} (values stay hidden)`,
+      action: "vercel.env_list",
+    }),
+  },
+  {
+    re: /^(?:show|list|get)\s+domains?\s+for\s+([\w.-]+)$/i,
+    build: (m) => ({
+      command: "domains",
+      args: [m[1]],
+      confidence: "exact",
+      echo: `list domains for ${m[1]}`,
+      action: "vercel.domains",
+    }),
+  },
   {
     re: /^(?:hey |hi |please |can you |could you )*(?:show|list|see|get|what(?:'s| is)|my)\s*(?:all\s+)?(?:my\s+|git\s*hub\s+)?repos(?:itories)?\s*(?:page\s*(\d+))?$/i,
     build: (m) => ({ command: "repos", args: m[1] ? [m[1]] : [], confidence: "exact", echo: "list your repositories" }),
@@ -88,7 +245,7 @@ const RULES: Rule[] = [
     }),
   },
   {
-    re: /^(?:deploy|ship)\s+(?:my\s+)?(?!(?:it|this|that|the|a)$)([\w./-]+)(?:\s+(?:to|on)\s+(vercel|render))?(?:\s+(?:from|branch)\s+([\w./-]+))?$/i,
+    re: /^(?:deploy|ship)\s+(?:my\s+)?(?!(?:it|this|that|the|a)$)([\w./-]+)(?:\s+(?:to|on)\s+(vercel|render))?(?:\s+(?:from\s+branch|from|branch)\s+([\w./-]+))?$/i,
     build: (m) => ({
       command: "deploy",
       args: [m[2] ? m[2].toLowerCase() : "vercel", m[1], m[3] ?? "main"],
@@ -338,14 +495,19 @@ const CUES: { words: string[]; command: string; hint: string }[] = [
   { words: ["commit", "commits"], command: "commits", hint: "try \"show commits for owner/name\" or /commits owner/name" },
   { words: ["comment", "review"], command: "pr", hint: "try \"comment on pr 12 in owner/name <text>\"" },
   { words: ["promote", "production"], command: "promote", hint: "try \"promote <deployment-id>\" or /promote <deployment-id>" },
-  { words: ["dns", "record", "domain", "cache", "purge", "cdn"], command: "dns", hint: "try \"list dns for example.com\" or /dns (Cloudflare coming soon)" },
-  { words: ["zone", "zones", "cloudflare"], command: "zones", hint: "try /zones (Cloudflare coming soon)" },
-  { words: ["service", "services", "render", "restart"], command: "services", hint: "try /services (Render coming soon)" },
+  { words: ["dns", "record", "domain", "cache", "purge", "cdn"], command: "dns", hint: "try \"list dns for example.com\" or /dns (Cloudflare, when enabled)" },
+  { words: ["zone", "zones", "cloudflare"], command: "zones", hint: "try /zones (Cloudflare, when enabled)" },
+  { words: ["service", "services", "render", "restart"], command: "services", hint: "try /services (Render, when enabled)" },
   { words: ["connect", "login", "auth"], command: "connect", hint: "try /connect" },
   { words: ["status", "health", "online"], command: "status", hint: "try /status or \"run health check\"" },
   { words: ["activity", "happened", "events"], command: "activity", hint: "try /activity or \"activity in the last 24h\"" },
   { words: ["workflow", "workflows", "ship", "pipeline", "run"], command: "workflows", hint: `try /workflows (${WORKFLOW_IDS.join(", ")})` },
   { words: ["project", "projects"], command: "projects", hint: "try \"list my projects\" or /projects" },
+  { words: ["preview"], command: "deploy", hint: "try \"preview deploy my-app\" (not production)" },
+  { words: ["worker", "workers"], command: "workers", hint: "try \"list my workers\" (Cloudflare, when enabled)" },
+  { words: ["scale", "suspend", "resume", "instances"], command: "services", hint: "try \"scale service api to 3 instances\" (Render, when enabled)" },
+  { words: ["notification", "notifications", "digest", "alert", "alerts", "watch"], command: "notifications", hint: "try \"notifications off\", \"watch owner/repo\" or /alerts" },
+  { words: ["account", "accounts", "switch"], command: "connections", hint: "try \"list my accounts\" or \"switch github account to @name\"" },
 ];
 
 /** Whole-word/phrase cue match: "starting" must not cue "star". */

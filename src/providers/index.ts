@@ -31,8 +31,8 @@ export const PROVIDER_LIST: ProviderDef[] = [
     icon: "🐙",
     connectKind: "oauth",
     tokenHelp:
-      "Create a Personal Access Token at github.com → Settings → Developer settings → Personal access tokens (classic). Give it repo + workflow + read:org scopes (add delete_repo only if you want Tandem to delete repos).",
-    scopesHint: "repo, workflow, read:org (or install the Tandem GitHub App)",
+      "Create a Personal Access Token at github.com → Settings → Developer settings → Personal access tokens (classic). Give it repo + workflow + read:org scopes (add notifications for /gh-notifications, delete_repo only if you want Tandem to delete repos).",
+    scopesHint: "repo, workflow, read:org (+ notifications for /gh-notifications), or install the Tandem GitHub App",
   },
   {
     name: "vercel",
@@ -40,8 +40,8 @@ export const PROVIDER_LIST: ProviderDef[] = [
     icon: "▲",
     connectKind: "oauth",
     tokenHelp:
-      "Create a token at vercel.com → Account Settings → Tokens. Commands use your personal account until you pick a team with /vercel-team.",
-    scopesHint: "full account access (OAuth) or a token with project scope; team via /vercel-team",
+      "Create a token at vercel.com → Account Settings → Tokens. Each connected account keeps its own team choice (/vercel-team); commands use the active account only.",
+    scopesHint: "full account access (OAuth) or a token with project scope; per-account team via /vercel-team",
   },
   {
     name: "cloudflare",
@@ -49,8 +49,8 @@ export const PROVIDER_LIST: ProviderDef[] = [
     icon: "☁️",
     connectKind: "oauth",
     tokenHelp:
-      "Create an API token at dash.cloudflare.com → Profile → API Tokens. Grant Zone:Read + DNS:Edit for your zones (add Zone:Cache Purge if you want /purge).",
-    scopesHint: "Zone:Read, DNS:Edit, Cache Purge for /purge",
+      "Create an API token at dash.cloudflare.com → Profile → API Tokens. Grant Zone:Read + DNS:Edit for your zones (add Zone:Cache Purge for /purge, Zone Settings:Edit for /security-level, and account reads — Workers Scripts, Pages, R2, KV, D1, Analytics — for /workers, /pages, /r2, /kv, /d1, /analytics).",
+    scopesHint: "Zone:Read, DNS:Edit (+ Cache Purge, Zone Settings:Edit, Workers/Pages/R2/KV/D1/Analytics reads for those commands)",
   },
   {
     name: "render",
@@ -73,9 +73,8 @@ export interface ValidationResult {
   ok: boolean;
   /**
    * Who the token belongs to — e.g. "@octocat" or "you@example.com".
-   * For Vercel the stored identity may later gain a "[team:<id>|personal]"
-   * suffix (per-user team scope, /vercel-team); validation returns it plain,
-   * so reconnecting resets the team choice.
+   * Vercel team choice is stored per account (teamId/teamSlug), never in
+   * the identity; validation returns the plain identity.
    */
   identity?: string;
   error?: string;

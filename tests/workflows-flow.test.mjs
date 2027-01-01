@@ -124,7 +124,7 @@ test("nlp: held-back phrases check providerEnabled", () => {
     const r = nlp.parse(phrase);
     assert.equal(r.heldBackProvider, provider, phrase);
     assert.equal(r.comingSoon, true, phrase);
-    assert.match(r.echo, /coming soon/, phrase);
+    assert.match(r.echo, /switched off|coming soon/, phrase);
   }
   process.env.ENABLE_CLOUDFLARE = "true";
   process.env.ENABLE_RENDER = "true";
@@ -132,7 +132,7 @@ test("nlp: held-back phrases check providerEnabled", () => {
     const zones = nlp.parse("list zones");
     assert.equal(zones.command, "zones");
     assert.equal(zones.comingSoon, false);
-    assert.doesNotMatch(zones.echo, /coming soon/);
+    assert.doesNotMatch(zones.echo, /switched off|coming soon/);
     assert.equal(nlp.parse("restart api").comingSoon, false);
   } finally {
     delete process.env.ENABLE_CLOUDFLARE;

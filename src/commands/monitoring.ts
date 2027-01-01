@@ -11,7 +11,6 @@
 
 import { Telegraf, Context } from "telegraf";
 import {
-  logActivity,
   listActivity,
   addWatch,
   removeWatch,
@@ -23,6 +22,7 @@ import {
   setSettings,
   listTasks,
   getConnection,
+  listConnections,
   removeConnection,
   listWatchesForRepo,
 } from "../store.js";
@@ -34,10 +34,13 @@ import {
   parseArgs,
   askConfirmAction,
   registerConfirmAction,
+  logAccountActivity,
+  redactSecrets,
 } from "./shared.js";
 import { providerDef, PROVIDER_LIST } from "../providers/index.js";
 import { config, providerEnabled } from "../config.js";
 import { isTaskStuck, reapStuckTasks } from "../workflows.js";
+import { ACTIONS, destructiveActions } from "../actions.js";
 import * as gh from "../providers/github.js";
 
 function argsOf(ctx: Context): string[] {
@@ -127,7 +130,7 @@ export async function cmdActivity(ctx: Context, args: string[]) {
       `📊 <b>Activity</b> — ${windowLabel(windowHours)}: ${capped ? "at least " : ""}${rows.length} event(s)` +
         `${rows.length > limit ? `, showing latest ${limit}` : ""}\n\n${rows
           .slice(0, limit)
-          .map((a) => `${a.provider ? providerDef(a.provider)?.icon ?? "🔧" : "🤖"} <b>${escapeHtml(a.action)}</b>${a.detail ? ` — ${escapeHtml(a.detail.slice(0, 70))}` : ""} <i>${fmtAgo(a.createdAt)}</i>`)
+          .map((a) => `${a.provider ? providerDef(a.provider)?.icon ?? "🔧" : "🤖"} <b>${escapeHtml(a.action)}</b>${a.detail ? ` — ${escapeHtml(redactSecrets(a.detail).slice(0, 70))}` : ""} <i>${fmtAgo(a.createdAt)}</i>`)
           .join("\n")}`,
       { parse_mode: "HTML" }
     );
@@ -139,7 +142,7 @@ export async function cmdActivity(ctx: Context, args: string[]) {
   }
   return ctx.reply(
     `📊 <b>Activity</b> — latest ${rows.length}\n\n${rows
-      .map((a) => `${a.provider ? providerDef(a.provider)?.icon ?? "🔧" : "🤖"} <b>${escapeHtml(a.action)}</b>${a.detail ? ` — ${escapeHtml(a.detail.slice(0, 70))}` : ""} <i>${fmtAgo(a.createdAt)}</i>`)
+      .map((a) => `${a.provider ? providerDef(a.provider)?.icon ?? "🔧" : "🤖"} <b>${escapeHtml(a.action)}</b>${a.detail ? ` — ${escapeHtml(redactSecrets(a.detail).slice(0, 70))}` : ""} <i>${fmtAgo(a.createdAt)}</i>`)
       .join("\n")}\n\n<i>/activity 24h or /activity 7d for a time window.</i>`,
     { parse_mode: "HTML" }
   );
@@ -176,6 +179,9 @@ export async function cmdWatch(ctx: Context, args: string[]) {
   await askConfirmAction(ctx, {
     kind: "monitoring.watch",
     args: { repo, events },
+    provider: "github",
+    accountId: conn.accountId,
+    accountLabel: conn.label,
     question:
       `${already ? "Update the watch on" : "Watch"} <b>${escapeHtml(repo)}</b> for ${events.length ? escapeHtml(events.join(", ")) : "all events"}?\n` +
       `Tandem will install a repo webhook (needs admin scope), enable default alerts for ${escapeHtml(alertEvents.join(", "))}` +
@@ -205,7 +211,8 @@ registerConfirmAction("monitoring.watch", async (ctx, args) => {
       await setSettings(user.telegramUserId, { notificationsEnabled: true });
     }
     return (
-      `👀 Watching <b>${escapeHtml(repo)}</b> ${hook.created ? "(webhook installed)" : "(webhook already present)"}.\n` +
+      `👀 Watching <b>${escapeHtml(repo)}</b> ${hook.created ? "(webhook installed)" : "(webhook already present)"} ` +
+      `via GitHub account <b>${escapeHtml(conn.label)}</b>.\n` +
       `🔔 Default alerts enabled for ${escapeHtml(alertEvents.join(", "))} and notifications are on, so matching events will message you.\n` +
       `/alerts to change which events notify you · /notifications off to mute · /unwatch ${escapeHtml(repo)} to stop.`
     );
@@ -226,9 +233,15 @@ export async function cmdUnwatch(ctx: Context, args: string[]) {
   }
   const target = watches.find((w) => w.repo.toLowerCase() === repo.toLowerCase());
   if (!target) return ctx.reply(`You're not watching ${escapeHtml(repo)}. /unwatch with no argument lists your watches.`);
+  // Bind to the active GitHub account (webhook removal uses it); with no
+  // account connected the local watch can still be removed unbound.
+  const conn = await getConnection(user.telegramUserId, "github");
   await askConfirmAction(ctx, {
     kind: "monitoring.unwatch",
     args: { repo: target.repo },
+    provider: conn ? "github" : undefined,
+    accountId: conn?.accountId,
+    accountLabel: conn?.label,
     question:
       `Stop watching <b>${escapeHtml(target.repo)}</b>${target.events.length ? ` (${escapeHtml(target.events.join(", "))})` : ""}? ` +
       `You will stop getting alerts for it, and the repo webhook is removed if nobody else watches it.`,
@@ -236,12 +249,12 @@ export async function cmdUnwatch(ctx: Context, args: string[]) {
   });
 }
 
-registerConfirmAction("monitoring.unwatch", async (ctx, args) => {
+registerConfirmAction("monitoring.unwatch", async (ctx, args, binding) => {
   const repo = String(args.repo ?? "");
   const user = await userFromCtx(ctx);
   if (!user || !validRepo(repo)) return;
   await removeWatch(user.telegramUserId, "github", repo);
-  await logActivity(user.telegramUserId, "github", "watches.remove", repo);
+  await logAccountActivity(user.telegramUserId, "github", binding?.accountLabel, "watches.remove", repo);
   // Remove the repo webhook too, unless other users still watch this repo.
   let note = "";
   try {
@@ -324,6 +337,7 @@ export async function cmdDigest(ctx: Context, args: string[]) {
   const [toggle] = args;
   if (toggle === "on" || toggle === "off") {
     await setSettings(user.telegramUserId, { digestEnabled: toggle === "on" });
+    await logAccountActivity(user.telegramUserId, null, undefined, "digest.toggle", toggle).catch(() => {});
     const settings = await getSettings(user.telegramUserId);
     return ctx.reply(
       `☀️ Daily digest ${toggle === "on" ? "enabled" : "disabled"} (sent ~08:00 UTC).` +
@@ -346,6 +360,7 @@ export async function cmdNotifications(ctx: Context, args: string[]) {
   const [toggle] = args;
   if (toggle === "on" || toggle === "off") {
     await setSettings(user.telegramUserId, { notificationsEnabled: toggle === "on" });
+    await logAccountActivity(user.telegramUserId, null, undefined, "notifications.toggle", toggle).catch(() => {});
     return ctx.reply(
       `🔔 Notifications ${toggle === "on" ? "enabled — watch alerts and the daily digest can message you." : "muted — watch alerts and the daily digest will stay silent."}`
     );
@@ -416,9 +431,11 @@ export async function cmdPermissions(ctx: Context) {
     `🔐 <b>Permissions Tandem holds</b>\n\nThese are broad for some providers; review them honestly:\n\n` +
       PROVIDER_LIST.map(
         (p) =>
-          `${p.icon} <b>${p.displayName}</b>${providerEnabled(p.name) ? "" : " (coming soon)"} — ${escapeHtml(p.scopesHint)}`
+          `${p.icon} <b>${p.displayName}</b>${providerEnabled(p.name) ? "" : " (switched off here)"} — ${escapeHtml(p.scopesHint)}`
       ).join("\n") +
-      `\n\nTokens are encrypted at rest and never shown back to you.\n/connections to see what's linked.`,
+      `\n\n${ACTIONS.length} actions in the registry, ${destructiveActions().length} of them destructive and always confirmed first.` +
+      `\nEach connected account has its own encrypted token; commands use the active account per provider, ` +
+      `and confirmations name the account they will run against. Tokens are never shown back to you.\n/connections to see what's linked.`,
     { parse_mode: "HTML" }
   );
 }
@@ -432,7 +449,7 @@ export async function cmdIntegration(ctx: Context, args: string[]) {
       `🔌 <b>Integrations</b>\n\n` +
         PROVIDER_LIST.map(
           (p) =>
-            `${p.icon} ${p.displayName} — ${providerEnabled(p.name) ? (p.connectKind === "oauth" ? "login flow" : "API key") : "coming soon"}`
+            `${p.icon} ${p.displayName} — ${providerEnabled(p.name) ? (p.connectKind === "oauth" ? "login flow" : "API key") : "switched off here"}`
         ).join("\n") +
         `\n\n/integration <name> for details.`,
       { parse_mode: "HTML" }
@@ -440,12 +457,21 @@ export async function cmdIntegration(ctx: Context, args: string[]) {
   }
   const def = providerDef(provider);
   if (!def) return ctx.reply(`Unknown provider "${escapeHtml(provider)}".`);
-  const conn = await getConnection(user.telegramUserId, provider);
+  const accounts = await listConnections(user.telegramUserId, provider);
+  const accountLines = accounts.length
+    ? accounts
+        .map(
+          (a) =>
+            `${a.active ? "🟢" : "⚪"} <b>${escapeHtml(a.label)}</b>${a.active ? " (active)" : ""} via ${escapeHtml(a.authType)}` +
+            `${a.teamSlug ? ` · team ${escapeHtml(a.teamSlug)}` : ""} · since ${escapeHtml(a.connectedAt.slice(0, 10))}`
+        )
+        .join("\n")
+    : "⚪ not connected";
   return ctx.reply(
-    `${def.icon} <b>${def.displayName}</b>${providerEnabled(provider) ? "" : " (coming soon)"}\n\n` +
-      `Status: ${conn ? `🟢 connected${conn.identity ? ` as ${escapeHtml(conn.identity)}` : ""} via ${escapeHtml(conn.authType)}` : "⚪ not connected"}\n` +
+    `${def.icon} <b>${def.displayName}</b>${providerEnabled(provider) ? "" : " (switched off on this deployment)"}\n\n` +
+      `Accounts (${accounts.length}):\n${accountLines}\n\n` +
       `Needs: ${escapeHtml(def.scopesHint)}\n\n` +
-      `${conn ? `/disconnect ${escapeHtml(provider)} to remove.` : providerEnabled(provider) ? `/connect ${escapeHtml(provider)} to add.` : "Not available yet — GitHub and Vercel work today."}`,
+      `${accounts.length ? `Commands use the active account. /disconnect ${escapeHtml(provider)} removes one account; other accounts stay connected.` : providerEnabled(provider) ? `/connect ${escapeHtml(provider)} to add an account.` : "Not enabled here — the owner can switch it on (see SETUP.md)."}`,
     { parse_mode: "HTML" }
   );
 }
@@ -457,21 +483,39 @@ export async function cmdReconnect(ctx: Context, args: string[]) {
   if (!provider || !providerDef(provider)) return ctx.reply("Usage: /reconnect <github|vercel|cloudflare|render>");
   const existing = await getConnection(user.telegramUserId, provider);
   if (!existing) return ctx.reply(`${escapeHtml(provider)} is not connected. Use /connect ${escapeHtml(provider)}.`);
+  const others = (await listConnections(user.telegramUserId, provider)).length - 1;
   await askConfirmAction(ctx, {
     kind: "monitoring.reconnect",
-    args: { provider },
-    question: `Disconnect <b>${escapeHtml(provider)}</b>${existing.identity ? ` (${escapeHtml(existing.identity)})` : ""} so you can reconnect it? The stored credential is deleted.`,
+    args: { provider, accountId: existing.accountId, accountLabel: existing.label },
+    provider,
+    accountId: existing.accountId,
+    accountLabel: existing.label,
+    question:
+      `Disconnect the active <b>${escapeHtml(provider)}</b> account <b>${escapeHtml(existing.label)}</b> so you can reconnect it? ` +
+      `Only this account's stored credential is deleted${others > 0 ? `; your other ${others} ${escapeHtml(provider)} account(s) stay connected` : ""}.`,
     yesLabel: "🔄 Yes, clear it",
   });
 }
 
-registerConfirmAction("monitoring.reconnect", async (ctx, args) => {
+registerConfirmAction("monitoring.reconnect", async (ctx, args, binding) => {
   const provider = String(args.provider ?? "");
   const user = await userFromCtx(ctx);
   if (!user || !providerDef(provider)) return;
-  await removeConnection(user.telegramUserId, provider);
-  await logActivity(user.telegramUserId, provider, "disconnected", "reconnect requested");
-  await ctx.reply(`🔄 Old ${escapeHtml(provider)} connection cleared.\n/connect ${escapeHtml(provider)} to link it again.`);
+  // Remove exactly the confirmed account, never whichever is active now
+  // (runConfirmAction already refused if the active account changed).
+  const accountId = typeof args.accountId === "string" ? args.accountId : binding?.accountId;
+  const removed = await removeConnection(user.telegramUserId, provider, accountId);
+  await logAccountActivity(
+    user.telegramUserId,
+    provider,
+    removed?.label ?? binding?.accountLabel,
+    "disconnected",
+    "reconnect requested"
+  );
+  await ctx.reply(
+    `🔄 ${escapeHtml(provider)} account <b>${escapeHtml(removed?.label ?? binding?.accountLabel ?? "")}</b> cleared.\n/connect ${escapeHtml(provider)} to link it again.`,
+    { parse_mode: "HTML" }
+  );
 });
 
 export function register(bot: Telegraf) {
