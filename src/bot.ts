@@ -1196,9 +1196,12 @@ export function createBot() {
     if (!user) return;
 
     if (text.startsWith("/")) {
-      // Unknown slash command: suggest closest real commands.
+      // Known slash commands are handled by their command handlers;
+      // the text handler must not answer them a second time.
       const typed = text.slice(1).split(/[\s@]/)[0].toLowerCase().replace(/-/g, "_");
       const known = botCommands().map((c) => c.command);
+      if (known.includes(typed)) return;
+      // Unknown slash command: suggest closest real commands.
       const close = known
         .map((c) => ({ c, score: c.startsWith(typed) || typed.startsWith(c) ? 0 : Math.abs(c.length - typed.length) + (c[0] === typed[0] ? 0 : 3) }))
         .sort((a, b) => a.score - b.score)
@@ -1379,18 +1382,14 @@ export function createBot() {
       );
     }
 
-    // LLM layer: plain words become a validated plan. Any failure
-    // (no key, budget spent, providers down) falls through to the
-    // deterministic phrases below, so the bot never goes dumb.
-    if (llmConfigured()) {
-      const handled = await handleLlmMessage(ctx, text).catch(() => false);
-      if (handled) return;
-    }
-
-    // Phase 7 — deterministic natural language.
+    // Deterministic exact phrases first: "connect vercel", greetings
+    // and other known intents must never be improvised by the LLM
+    // (it once answered a connect request with "I don't have a tool").
     const parsed = nlpParse(text);
     if (parsed && parsed.confidence === "exact") {
-      await ctx.reply(`⚡ <i>${escapeHtml(parsed.echo)}</i>…`, { parse_mode: "HTML" }).catch(() => {});
+      if (parsed.command !== "home" && parsed.command !== "connect") {
+        await ctx.reply(`⚡ <i>${escapeHtml(parsed.echo)}</i>…`, { parse_mode: "HTML" }).catch(() => {});
+      }
       const dispatch: Record<string, ((ctx: Context, args: string[]) => Promise<unknown>) | undefined> = {
         repos: cmdRepos,
         create_repo: cmdCreateRepo,
@@ -1447,10 +1446,19 @@ export function createBot() {
       if (fn) return void (await fn(ctx, parsed.args));
       if (parsed.command === "status") return void (await sendStatus(ctx));
       if (parsed.command === "connect") return void (await startConnect(ctx, parsed.args[0] ?? ""));
+      if (parsed.command === "home") return void (await showHome(ctx));
       if (parsed.command === "help")
         return void (await ctx.reply(helpText(), { parse_mode: "HTML" }));
       return;
     }
+    // LLM layer: plain words become a validated plan. Any failure
+    // (no key, budget spent, providers down) falls through to the
+    // deterministic suggestions below, so the bot never goes dumb.
+    if (llmConfigured()) {
+      const handled = await handleLlmMessage(ctx, text).catch(() => false);
+      if (handled) return;
+    }
+
     if (parsed && parsed.confidence === "likely") {
       return ctx.reply(
         `💬 ${escapeHtml(parsed.echo)}`,
