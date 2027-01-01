@@ -1,3 +1,5 @@
+![Tandem: your dev stack, one chat. A Telegram conversation showing a deploy plan waiting for confirmation.](docs/assets/hero.svg)
+
 # Tandem
 
 **Your entire stack. One conversation.**
@@ -155,6 +157,14 @@ accounts, or providers, and ambiguous requests should get a
 clarification question rather than a guess. With no key set, plain
 English is deterministic phrase matching, and an unrecognized phrase
 gets a suggestion or nothing.
+
+## Architecture
+
+![System architecture: Telegram talks to Tandem on Vercel through a secret-verified webhook; Tandem calls GitHub, Vercel, Cloudflare and Render APIs; the LLM chain only plans; state lives in Neon Postgres or Upstash Redis with an AES-256-GCM token vault.](docs/assets/architecture.svg)
+
+![Request flow: message, access gate, slash command, phrase match or LLM plan, code validation, confirmation before anything mutating, execution on the active account, honest result in chat.](docs/assets/request-flow.svg)
+
+![Security model: AES-256-GCM vault bound to user, provider and account; one encrypted token per account; single-use confirmations bound to the account; user isolation; audit log names accounts, never tokens.](docs/assets/security.svg)
 
 ## Tech stack
 

@@ -1,0 +1,96 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1280" height="640" viewBox="0 0 1280 640">
+<defs>
+  <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+    <stop offset="0" stop-color="#0A1233"/><stop offset="1" stop-color="#04081A"/>
+  </linearGradient>
+  <radialGradient id="wash" cx="0.5" cy="0.5" r="0.5">
+    <stop offset="0" stop-color="#2E5FE8" stop-opacity="0.38"/>
+    <stop offset="0.55" stop-color="#2AABEE" stop-opacity="0.14"/>
+    <stop offset="1" stop-color="#2AABEE" stop-opacity="0"/>
+  </radialGradient>
+  <linearGradient id="headGrad" x1="0" y1="0" x2="1" y2="0">
+    <stop offset="0" stop-color="#22D3EE"/><stop offset="1" stop-color="#3B82F6"/>
+  </linearGradient>
+  <linearGradient id="logoGrad" x1="0" y1="0" x2="1" y2="1">
+    <stop offset="0" stop-color="#2AABEE"/><stop offset="1" stop-color="#2E5FE8"/>
+  </linearGradient>
+  <linearGradient id="accent" x1="0" y1="0" x2="1" y2="0">
+    <stop offset="0" stop-color="#22D3EE"/><stop offset="0.55" stop-color="#3B82F6"/><stop offset="1" stop-color="#8B5CF6"/>
+  </linearGradient>
+  <pattern id="dots" width="28" height="28" patternUnits="userSpaceOnUse">
+    <circle cx="2" cy="2" r="1.6" fill="#FFFFFF" fill-opacity="0.055"/>
+  </pattern>
+  <clipPath id="panelClip"><rect x="762" y="88" width="446" height="464" rx="26"/></clipPath>
+</defs>
+
+<rect width="1280" height="640" fill="url(#bg)"/>
+<rect width="1280" height="640" fill="url(#dots)"/>
+<ellipse cx="1120" cy="30" rx="560" ry="380" fill="url(#wash)"/>
+<ellipse cx="90" cy="660" rx="420" ry="260" fill="url(#wash)" opacity="0.45"/>
+
+<!-- LEFT -->
+<g font-family="'Space Grotesk','Inter',sans-serif">
+  <rect x="72" y="60" width="56" height="56" rx="15" fill="url(#logoGrad)"/>
+  <g transform="translate(86,74) scale(1.18)">
+    <path d="M9.04 15.31l-.38 4.02c.54 0 .78-.23 1.06-.5l2.55-2.44 5.28 3.87c.97.53 1.66.25 1.92-.9l3.48-16.36c.31-1.42-.51-1.97-1.46-1.63L1.7 9.42C.3 9.97.32 10.8 1.46 11.15l5.2 1.62L18.74 5.2c.57-.38 1.09-.17.66.21L9.04 15.31z" fill="#FFFFFF"/>
+  </g>
+  <text x="144" y="99" font-size="34" font-weight="700" fill="#FFFFFF" letter-spacing="-0.5">Tandem</text>
+
+  <text x="70" y="248" font-size="67" font-weight="700" fill="#FFFFFF" letter-spacing="-1.6">Your dev stack.</text>
+  <text x="70" y="326" font-size="67" font-weight="700" fill="url(#headGrad)" letter-spacing="-1.6">One chat.</text>
+</g>
+<rect x="72" y="356" width="64" height="5" rx="2.5" fill="url(#accent)"/>
+<g font-family="'Inter',sans-serif" font-size="20.5" fill="#FFFFFF" fill-opacity="0.72">
+  <text x="72" y="402">Telegram-native DevOps for GitHub, Vercel,</text>
+  <text x="72" y="432">Cloudflare and Render.</text>
+</g>
+<line x1="72" y1="512" x2="640" y2="512" stroke="#FFFFFF" stroke-opacity="0.14" stroke-width="1"/>
+<text x="72" y="548" font-family="'JetBrains Mono',monospace" font-size="13.5" fill="#FFFFFF" fill-opacity="0.62">Multiple accounts per provider · Confirm before anything breaks</text>
+
+<!-- RIGHT: Telegram panel -->
+<g clip-path="url(#panelClip)">
+  <rect x="762" y="88" width="446" height="464" fill="#E7EDF3"/>
+  <rect x="762" y="88" width="446" height="464" fill="url(#dots)" opacity="0.7"/>
+  <rect x="762" y="88" width="446" height="68" fill="#FFFFFF"/>
+  <line x1="762" y1="156" x2="1208" y2="156" stroke="#0A1233" stroke-opacity="0.08"/>
+</g>
+<rect x="762" y="88" width="446" height="464" rx="26" fill="none" stroke="#FFFFFF" stroke-opacity="0.16" stroke-width="1.5"/>
+
+<circle cx="806" cy="122" r="21" fill="url(#logoGrad)"/>
+<g transform="translate(795.5,111.5) scale(0.88)">
+  <path d="M9.04 15.31l-.38 4.02c.54 0 .78-.23 1.06-.5l2.55-2.44 5.28 3.87c.97.53 1.66.25 1.92-.9l3.48-16.36c.31-1.42-.51-1.97-1.46-1.63L1.7 9.42C.3 9.97.32 10.8 1.46 11.15l5.2 1.62L18.74 5.2c.57-.38 1.09-.17.66.21L9.04 15.31z" fill="#FFFFFF"/>
+</g>
+<g font-family="'Inter',sans-serif">
+  <text x="840" y="119" font-size="19" font-weight="700" fill="#101828">Tandem</text>
+  <rect x="930" y="103" width="40" height="19" rx="5" fill="#EAF4FE"/>
+  <text x="939" y="117" font-size="11.5" font-weight="700" fill="#2AABEE">BOT</text>
+  <circle cx="845" cy="137" r="4" fill="#22C55E"/>
+  <text x="855" y="141" font-size="13.5" fill="#667085">online</text>
+
+  <!-- user bubble -->
+  <path d="M906 190 h252 a16 16 0 0 1 16 16 v22 a16 16 0 0 1 -16 16 h-252 a16 16 0 0 1 -16 -16 v-22 a16 16 0 0 1 16 -16z" fill="#D8ECFD"/>
+  <text x="912" y="222" font-size="17" fill="#101828">deploy my-app to production</text>
+
+  <!-- bot bubble -->
+  <rect x="788" y="268" width="318" height="168" rx="16" fill="#FFFFFF"/>
+  <text x="812" y="302" font-size="17" font-weight="700" fill="#101828">Plan</text>
+  <text x="812" y="332" font-size="16" fill="#344054">1. Deploy my-app (Vercel · personal)</text>
+  <text x="812" y="360" font-size="16" fill="#344054">2. Watch the build, report back</text>
+  <rect x="812" y="380" width="128" height="38" rx="10" fill="#2E5FE8"/>
+  <text x="876" y="405" font-size="15.5" font-weight="600" fill="#FFFFFF" text-anchor="middle">Confirm</text>
+  <rect x="952" y="380" width="128" height="38" rx="10" fill="#EAECF0"/>
+  <text x="1016" y="405" font-size="15.5" font-weight="600" fill="#344054" text-anchor="middle">Cancel</text>
+
+  <!-- bot status line -->
+  <rect x="788" y="458" width="336" height="42" rx="14" fill="#FFFFFF"/>
+  <circle cx="810" cy="479" r="4.5" fill="#22C55E"/>
+  <text x="824" y="485" font-size="15" fill="#344054">Nothing runs until you tap Confirm.</text>
+</g>
+
+<!-- account chip overlapping panel -->
+<g>
+  <rect x="694" y="522" width="384" height="46" rx="23" fill="#0B173F" stroke="#FFFFFF" stroke-opacity="0.18"/>
+  <circle cx="720" cy="545" r="5" fill="#22D3EE"/>
+  <text x="736" y="550" font-family="'JetBrains Mono',monospace" font-size="14" fill="#FFFFFF">/connections · work account active</text>
+</g>
+</svg>

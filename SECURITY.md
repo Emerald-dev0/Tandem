@@ -1,5 +1,7 @@
 # Tandem: Security Model
 
+![Security model: AES-256-GCM vault bound to user, provider and account; one encrypted token per account; single-use confirmations bound to the account; user isolation; audit log names accounts, never tokens. Not protected: a compromised Telegram account or host.](docs/assets/security.svg)
+
 ## Credential handling
 
 - **Encryption at rest.** Every provider token is encrypted with AES-256-GCM
