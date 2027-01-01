@@ -45,16 +45,17 @@ export default async function handler(req, res) {
 
     if (q.error) {
       // User declined (or the provider refused) at the consent screen.
-      return fail(res, providerRaw, "the provider declined the connection. Send /connect to try again.", session);
+      console.error("oauth callback provider error:", String(q.error).slice(0, 80));
+      return fail(res, providerRaw, "the provider declined the connection. Send /connect to try again.", session, "declined");
     }
     if (!session) {
-      return fail(res, providerRaw, "this connect link expired or was already used. Send /connect again.", null);
+      return fail(res, providerRaw, "this connect link expired or was already used. Send /connect again.", null, "expired");
     }
     if (q.provider && String(q.provider) !== session.provider) {
-      return fail(res, providerRaw, "this link could not be identified. Send /connect and try again.", session);
+      return fail(res, providerRaw, "this link could not be identified. Send /connect and try again.", session, "mismatch");
     }
     if (!VALID.has(providerRaw) || !providerEnabled(storageProvider(providerRaw))) {
-      return fail(res, providerRaw, "this link could not be identified. Send /connect and try again.", session);
+      return fail(res, providerRaw, "this link could not be identified. Send /connect and try again.", session, "mismatch");
     }
 
     // Account binding from the state record: add a new account, or
@@ -62,7 +63,7 @@ export default async function handler(req, res) {
     // malformed binding fails closed; nothing is saved to a guessed slot.
     const binding = oauthBinding(session);
     if (!binding) {
-      return fail(res, providerRaw, "this connect link was incomplete. Send /connect and choose add or replace again.", session);
+      return fail(res, providerRaw, "this connect link was incomplete. Send /connect and choose add or replace again.", session, "binding");
     }
     if (binding.mode === "replace") {
       const accounts = await listConnections(session.userId, storageProvider(providerRaw));
@@ -71,7 +72,8 @@ export default async function handler(req, res) {
           res,
           providerRaw,
           "the account you were replacing is no longer connected, so nothing was saved. Send /connect and choose again.",
-          session
+          session,
+          "binding"
         );
       }
     }
@@ -81,7 +83,7 @@ export default async function handler(req, res) {
       ? { ok: true, identity: exchanged.identity }
       : await validateToken(storageProvider(providerRaw), exchanged.token, { allowAppInstall: providerRaw === "github_app" });
     if (!check.ok) {
-      return fail(res, providerRaw, "the provider rejected the connection. Send /connect to try again.", session);
+      return fail(res, providerRaw, "the provider rejected the connection. Send /connect to try again.", session, "validate");
     }
 
     const saved = await saveConnection(
@@ -115,8 +117,8 @@ export default async function handler(req, res) {
     }
     return res.status(200).send(successHtml(label, accountLabel, botUser));
   } catch (err) {
-    console.error("oauth callback error:", err?.name ?? "error");
-    return fail(res, providerRaw, "connection failed. Send /connect in Telegram to try again.", session);
+    console.error("oauth callback error:", err?.name ?? "error", String(err?.message ?? "").slice(0, 160));
+    return fail(res, providerRaw, "connection failed. Send /connect in Telegram to try again.", session, "exchange");
   }
 }
 
@@ -142,13 +144,13 @@ async function botUsername() {
  * Falls back to an HTML page (with a bot link if the username is known
  * but the redirect is not used) when the username is unknown.
  */
-async function fail(res, provider, reason, session) {
+async function fail(res, provider, reason, session, code = "unknown") {
   if (session?.userId != null) await clearPending(session.userId).catch(() => {});
   const label = providerLabel(provider);
   const botUser = await botUsername();
   if (botUser) {
     res.writeHead(302, {
-      Location: `https://t.me/${botUser}?start=oauth_fail_${label}`,
+      Location: `https://t.me/${botUser}?start=oauth_fail_${label}_${code}`,
     });
     return res.end();
   }

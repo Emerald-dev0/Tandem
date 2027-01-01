@@ -636,10 +636,22 @@ export function createBot() {
       );
     }
     if (payload.startsWith("oauth_fail_")) {
-      const provider = payload.slice("oauth_fail_".length);
+      const rest = payload.slice("oauth_fail_".length);
+      const [provider, code] = rest.split(/_(?=[a-z]+$)/).length > 1 && providerDef(rest.slice(0, rest.lastIndexOf("_")))
+        ? [rest.slice(0, rest.lastIndexOf("_")), rest.slice(rest.lastIndexOf("_") + 1)]
+        : [rest, ""];
       const def = providerDef(provider);
+      const reasons: Record<string, string> = {
+        declined: "The provider declined it or the integration is misconfigured (check the redirect URI in the provider's integration settings).",
+        expired: "That connect link expired or was already used. Fresh link below.",
+        mismatch: "That connect link could not be identified.",
+        binding: "That connect link was incomplete. Choose add or replace again.",
+        validate: "The provider gave a token but rejected it on validation.",
+        exchange: "Token exchange with the provider failed. The integration client ID or secret may be wrong.",
+      };
       return ctx.reply(
-        `😕 ${def ? escapeHtml(def.displayName) : "That"} connection did not finish. Nothing was saved.`,
+        `😕 ${def ? escapeHtml(def.displayName) : "That"} connection did not finish. Nothing was saved.` +
+          (reasons[code] ? `\n\n${reasons[code]}` : ""),
         {
           parse_mode: "HTML",
           reply_markup: Markup.inlineKeyboard([
@@ -1196,12 +1208,9 @@ export function createBot() {
     if (!user) return;
 
     if (text.startsWith("/")) {
-      // Known slash commands are handled by their command handlers;
-      // the text handler must not answer them a second time.
+      // Unknown slash command: suggest closest real commands.
       const typed = text.slice(1).split(/[\s@]/)[0].toLowerCase().replace(/-/g, "_");
       const known = botCommands().map((c) => c.command);
-      if (known.includes(typed)) return;
-      // Unknown slash command: suggest closest real commands.
       const close = known
         .map((c) => ({ c, score: c.startsWith(typed) || typed.startsWith(c) ? 0 : Math.abs(c.length - typed.length) + (c[0] === typed[0] ? 0 : 3) }))
         .sort((a, b) => a.score - b.score)
@@ -1382,14 +1391,18 @@ export function createBot() {
       );
     }
 
-    // Deterministic exact phrases first: "connect vercel", greetings
-    // and other known intents must never be improvised by the LLM
-    // (it once answered a connect request with "I don't have a tool").
+    // LLM layer: plain words become a validated plan. Any failure
+    // (no key, budget spent, providers down) falls through to the
+    // deterministic phrases below, so the bot never goes dumb.
+    if (llmConfigured()) {
+      const handled = await handleLlmMessage(ctx, text).catch(() => false);
+      if (handled) return;
+    }
+
+    // Phase 7 — deterministic natural language.
     const parsed = nlpParse(text);
     if (parsed && parsed.confidence === "exact") {
-      if (parsed.command !== "home" && parsed.command !== "connect") {
-        await ctx.reply(`⚡ <i>${escapeHtml(parsed.echo)}</i>…`, { parse_mode: "HTML" }).catch(() => {});
-      }
+      await ctx.reply(`⚡ <i>${escapeHtml(parsed.echo)}</i>…`, { parse_mode: "HTML" }).catch(() => {});
       const dispatch: Record<string, ((ctx: Context, args: string[]) => Promise<unknown>) | undefined> = {
         repos: cmdRepos,
         create_repo: cmdCreateRepo,
@@ -1446,19 +1459,10 @@ export function createBot() {
       if (fn) return void (await fn(ctx, parsed.args));
       if (parsed.command === "status") return void (await sendStatus(ctx));
       if (parsed.command === "connect") return void (await startConnect(ctx, parsed.args[0] ?? ""));
-      if (parsed.command === "home") return void (await showHome(ctx));
       if (parsed.command === "help")
         return void (await ctx.reply(helpText(), { parse_mode: "HTML" }));
       return;
     }
-    // LLM layer: plain words become a validated plan. Any failure
-    // (no key, budget spent, providers down) falls through to the
-    // deterministic suggestions below, so the bot never goes dumb.
-    if (llmConfigured()) {
-      const handled = await handleLlmMessage(ctx, text).catch(() => false);
-      if (handled) return;
-    }
-
     if (parsed && parsed.confidence === "likely") {
       return ctx.reply(
         `💬 ${escapeHtml(parsed.echo)}`,
