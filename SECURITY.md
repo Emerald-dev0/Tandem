@@ -118,11 +118,66 @@
   (unstar, reopen) run without asking. Every confirmation prompt names
   the account it will run against.
 - Rate limits: 15 messages / 10 s per user, 45 provider calls / min,
-  6 destructive confirmations / min. The destructive bucket is keyed
+  6 destructive confirmations / min. LLM use has its own per-user
+  daily budgets (`LLM_DAILY_REQUESTS` / `LLM_DAILY_TOKENS`, see the
+  LLM section above). The destructive bucket is keyed
   user + provider + account where the account is known, so one account
   hitting its limit does not lock another, and no account gets more
   than the per-account limit. Limits are per warm serverless instance,
   not global across instances.
+
+## Optional LLM layer
+
+The LLM layer is off until a provider key is set in the deployment
+environment (`GEMINI_API_KEY`, `GROQ_API_KEY`, `OPENROUTER_API_KEY`,
+or a custom `LLM_BASE_URL`). With no key, free text is deterministic
+phrase matching only and nothing is sent to any model provider. When
+configured, providers are tried in `LLM_PROVIDER` order (default
+`gemini,groq,openrouter,custom`); a rate limit (429) or timeout fails
+over down the chain, and if every provider fails, input falls back to
+deterministic phrase matching.
+
+- **The model proposes; code disposes.** The LLM can only propose a
+  plan made of actions from Tandem's registry (`src/actions.ts`),
+  limited to the requesting user's connected accounts and the
+  providers enabled on the deployment. It cannot invent actions,
+  accounts, or providers. Code validates every step before anything
+  runs.
+- **Confirmation is the gate.** A read-only single step may run
+  directly. Anything mutating, destructive, or multi-step shows the
+  full plan with account labels and needs the user's confirmation
+  first, under the same rules as the rest of Tandem: same user, same
+  private chat, single-use, expiring, and bound to the account shown.
+  Switching the active account after the prompt refuses the plan
+  instead of rerouting it. Execution reuses the existing handlers and
+  their own confirmations, so an LLM-proposed delete still needs
+  type-to-confirm.
+- **Ambiguity should ask, not guess.** Ambiguous requests should get
+  a clarification question rather than a guessed plan. That is a
+  behaviour goal for the prompt and validation, not a guarantee: the
+  confirmation step is what protects you when the model gets it
+  wrong.
+- **Secrets are never sent to the model.** Provider tokens, the bot
+  token, `ENCRYPTION_KEY`, env values, and other secrets are never
+  included in what is sent to the LLM. Tool results, logs, and issue
+  or PR bodies are never fed back to the model either, so injected
+  instructions hiding in provider data cannot create plan steps; the
+  model only ever plans from the user's own request.
+- **Privacy boundary, plainly.** What *is* sent to the provider is
+  your message text, the short conversation context kept for
+  follow-ups (`/forget` clears it), and the account labels and
+  resource names needed to plan against your connected accounts
+  (for example a repo or project name in the request). The provider
+  sees that text. If a repo name or request itself is sensitive, do
+  not send it through a hosted provider: leave the layer off, or
+  point the custom endpoint at a local Ollama so nothing leaves your
+  machine.
+- **Budgets cap cost and abuse.** `LLM_DAILY_REQUESTS` (default 100)
+  and `LLM_DAILY_TOKENS` (default 200000) limit LLM use per user per
+  UTC day, on top of the provider's own limits. `/llm` shows status
+  and usage and never shows keys. LLM keys live only in the
+  deployment environment, like every other secret here; never paste
+  one into the bot chat.
 
 ## What is NOT protected
 
@@ -147,8 +202,24 @@
 - **"Everything" is a registry, not literally everything.** The action
   registry (`src/actions.ts`) lists what Tandem can do; anything not in
   it (provider billing, org admin, most provider settings) is out of
-  scope. There is no LLM: plain English is deterministic phrase
-  matching, and an unrecognized phrase does nothing rather than guess.
+  scope. The optional LLM plans only within that registry. With no
+  LLM key set, plain English is deterministic phrase matching, and an
+  unrecognized phrase does nothing rather than guess.
+- **The LLM provider sees your request text.** When the layer is on,
+  your message, the short conversation context, account labels, and
+  resource names in the request go to the configured provider
+  (Gemini, Groq, OpenRouter, or your custom endpoint). Secrets and
+  tool results do not, but the provider can read, log, and retain
+  what it receives under its own terms. Free tiers in particular may
+  use submitted data to improve the provider's models; check the
+  terms of the provider and tier you use before enabling it. A local
+  Ollama behind the custom endpoint avoids this entirely.
+- **The model can propose the wrong plan.** Validation keeps plans
+  inside the registry and your connected accounts, but it cannot know
+  you meant a different repo, project, or account than the one named
+  in the plan. Read the confirmation prompt, including the account
+  labels, before tapping Confirm. That prompt, not the model, is the
+  safety gate.
 - **Confirmations prove a tap, not intent.** They bind user, chat,
   account and a 10-minute window; they cannot tell a mistaken tap from
   a deliberate one. Type-to-confirm exists for the irreversible deletes.

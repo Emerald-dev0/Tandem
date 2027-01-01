@@ -27,10 +27,11 @@ No prior bot experience needed. Total time: ~10 minutes.
 | 4 | Vercel - projects, deployments, domains | ✅ Done |
 | 5 | Cloudflare: zones, DNS | Built, off by default. ENABLE_CLOUDFLARE=true registers the real handlers |
 | 6 | Render: services, restart | Built, off by default. ENABLE_RENDER=true registers the real handlers |
-| 7 | Plain-English phrases: "create a repo called X" | ✅ Done. Deterministic phrase matching, no LLM or planner |
+| 7 | Plain-English phrases: "create a repo called X" | ✅ Done. Deterministic phrase matching, always available as the fallback |
 | 8 | Workflows: fixed multi-step recipes | ✅ Done (diagnose, ship-it, site-launch, morning) |
 | 9 | Monitoring and notifications | ✅ Done for GitHub events. Digest and notifications are opt in |
 | 10 | Production hardening | ✅ Done |
+| 11 | Optional LLM layer: free-text requests planned from the action registry | Built, off until you set a provider key (Step 9) |
 
 ---
 
@@ -151,7 +152,8 @@ you pick, then redeploy:
   this is empty, but set it explicitly if you use a custom domain.
 - Optional: `SETUP_SECRET` (authenticated setup check; falls back to
   `CRON_SECRET`), `ENABLE_CLOUDFLARE=true` / `ENABLE_RENDER=true` (off by
-  default), plus the OAuth variables in Step 7.
+  default), the OAuth variables in Step 7, and the LLM provider keys in
+  Step 9 (the LLM layer stays off until one is set).
 
 Full list with comments: `.env.example`.
 
@@ -317,8 +319,10 @@ account updates its token in place instead of duplicating it.
 Say "create a private repo called my-app" in Telegram, then
 "deploy my-app to vercel" (production deploys ask you to confirm first,
 naming the account). "preview deploy my-app" asks for a preview deploy
-instead. Plain English is deterministic phrase matching, not an LLM:
-exact phrasings run, near misses get a suggested phrasing.
+instead. Plain English is deterministic phrase matching by default:
+exact phrasings run, near misses get a suggested phrasing. If you set
+an LLM provider key (Step 9), free text routes to the LLM first and
+the deterministic phrases become the fallback.
 
 ---
 
@@ -327,7 +331,8 @@ exact phrasings run, near misses get a suggested phrasing.
 Tandem covers GitHub and Vercel live (Cloudflare and Render behind their
 enable flags), deterministic plain-English phrases, workflows, monitoring
 and hardening. It runs - it just needs your
-credentials. Work through this list when you wake up:
+credentials. Work through this list when you wake up. The optional LLM
+layer is separate and off until you set a key; see Step 9.
 
 ### A. Database: Neon Postgres (2 min, free, no card)
 
@@ -420,6 +425,85 @@ webhook URL: `https://<your-custom-domain>/api/webhooks/github`.
 
 ---
 
+## Step 9: 🤖 Optional LLM layer (free providers, off until you set a key)
+
+Skip this step and nothing changes: slash commands, buttons, and
+deterministic plain-English phrases all work without an LLM. Set a
+provider key and free text routes to the LLM first, so you can phrase
+requests your own way ("make me a private repo for the landing page
+and deploy it to Vercel"). The model only proposes a plan
+from Tandem's action registry, limited to your connected accounts and
+enabled providers; code validates every step, and anything mutating,
+destructive, or multi-step shows the plan and asks you to confirm
+first. See [SECURITY.md](./SECURITY.md) for the full safety and
+privacy model, including exactly what text the provider sees.
+
+### Get a free key (pick one, or several for failover)
+
+Providers are tried in `LLM_PROVIDER` order (default
+`gemini,groq,openrouter,custom`). If one answers with a rate limit
+(429) or times out, Tandem fails over to the next provider in the
+chain, and finally to deterministic phrase matching. Recommended
+setup: **Gemini as primary, Groq as fallback.** Only providers with a
+key set (or, for custom, a base URL) take part.
+
+1. **Gemini (recommended primary):** go to
+   [aistudio.google.com](https://aistudio.google.com), sign in with a
+   Google account, and create an API key. Set it as `GEMINI_API_KEY`.
+   The default model is `gemini-2.5-flash-lite`; override it with
+   `LLM_MODEL_GEMINI`, or the endpoint with `LLM_BASE_URL_GEMINI`.
+2. **Groq (recommended fallback):** go to
+   [console.groq.com](https://console.groq.com), sign up, and create
+   an API key. Set it as `GROQ_API_KEY`. The default model is
+   `openai/gpt-oss-120b`; override it with `LLM_MODEL_GROQ`, or the
+   endpoint with `LLM_BASE_URL_GROQ`.
+3. **OpenRouter:** go to [openrouter.ai](https://openrouter.ai), sign
+   up, and create an API key. Set it as `OPENROUTER_API_KEY`. The
+   default model is `openrouter/free`; override it with
+   `LLM_MODEL_OPENROUTER`, or the endpoint with
+   `LLM_BASE_URL_OPENROUTER`.
+4. **Custom (bring your own key):** point `LLM_BASE_URL` at any
+   OpenAI-compatible endpoint, set `LLM_MODEL` to the model name, and
+   set `LLM_API_KEY` if the endpoint needs one. Self-hosters can point
+   this at a local Ollama, in which case no message text leaves their
+   machine.
+
+Add the variables wherever the rest of your environment lives (your
+local `.env`, or your host's environment settings), then restart or
+redeploy. Keys live only in the deployment environment; never paste
+them into the bot chat.
+
+### Free tiers (as checked Dec 2026; limits change)
+
+Check your provider console for the current numbers before relying on
+these; free tiers change without much notice.
+
+| Provider | Free tier, roughly |
+|---|---|
+| Gemini Flash-Lite (the default model) | About 500 requests/day |
+| Gemini Flash | About 20 requests/day |
+| Groq | About 100 requests/day and 200K tokens/day per chat model |
+| OpenRouter free models | 50 requests/day, rising to 1000/day after a one-time $10 credit purchase |
+| Cerebras | No permanent free tier |
+
+That is why Gemini Flash-Lite is the default primary and Groq the
+fallback: together they cover far more requests than one person
+normally sends a bot in a day, and failover covers the rest.
+
+### Budgets and commands
+
+- `LLM_DAILY_REQUESTS` (default 100) and `LLM_DAILY_TOKENS` (default
+  200000) cap LLM use per user per UTC day, on top of the provider's
+  own limits. They are a cost and abuse ceiling, not a target.
+- `/ask <request>` sends a request to the LLM explicitly. Plain free
+  text does the same when a provider is configured.
+- `/llm` shows which providers are configured and your usage against
+  the daily budgets. It never shows keys.
+- `/forget` clears the short conversation context Tandem keeps for
+  follow-up requests.
+
+---
+
 ## Troubleshooting
 
 | Problem | Fix |
@@ -429,3 +513,4 @@ webhook URL: `https://<your-custom-domain>/api/webhooks/github`.
 | `401 Unauthorized` | Token was copied wrong - regenerate one via BotFather `/revoke` |
 | Bot replies twice | Another copy of the bot is running somewhere - stop it |
 | `npm: command not found` | Install Node.js 20.9+ from nodejs.org |
+| LLM never answers / free text only matches exact phrases | No provider key is set, every provider in the chain failed over, or the daily budget is used up. Check `/llm`, then your keys and the provider console |
