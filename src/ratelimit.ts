@@ -2,12 +2,13 @@
  * Phase 10 — rate limiting.
  *
  * Sliding-window counters per user and per (user, action-kind). Pure
- * in-memory: per warm serverless instance, which is exactly the blast
- * radius we need to stop message floods and API hammering.
+ * in-memory: per warm serverless instance. That stops floods on one
+ * instance; it is NOT a global limit across instances (known limit).
  */
 
 interface Window {
   timestamps: number[];
+  windowMs: number;
 }
 
 const windows = new Map<string, Window>();
@@ -31,7 +32,7 @@ export function checkLimit(
 ): { ok: true } | { ok: false; retryAfterSec: number } {
   const key = `${kind}:${userId}`;
   const now = Date.now();
-  const w = windows.get(key) ?? { timestamps: [] };
+  const w = windows.get(key) ?? { timestamps: [], windowMs: spec.windowMs };
   w.timestamps = w.timestamps.filter((t) => now - t < spec.windowMs);
 
   if (w.timestamps.length >= spec.max) {
@@ -46,7 +47,8 @@ export function checkLimit(
   // Opportunistic GC so the map can't grow unbounded.
   if (windows.size > 5000) {
     for (const [k, v] of windows) {
-      if (v.timestamps.every((t) => now - t >= spec.windowMs)) windows.delete(k);
+      // Expire each window by its own length, never the current call's.
+      if (v.timestamps.every((t) => now - t >= v.windowMs)) windows.delete(k);
     }
   }
   return { ok: true };

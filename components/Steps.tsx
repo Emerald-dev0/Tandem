@@ -5,7 +5,7 @@ const STEPS = [
     num: "STEP 01",
     icon: "botmsg",
     title: "Open the bot",
-    text: "Tap “Start on Telegram”. Your account exists instantly — no forms, no password, no email.",
+    text: "Tap “Start on Telegram”. Your account is created on /start — no forms, no password, no email.",
   },
   {
     num: "STEP 02",
@@ -19,7 +19,7 @@ const STEPS = [
     title: "Just ask",
     text: "“Create a repo.” “Deploy it.” “What happened today?” Tandem does the rest — and confirms before anything breaks.",
   },
-];
+] as const;
 
 export function Steps() {
   return (
@@ -28,7 +28,7 @@ export function Steps() {
         <div className="sec-head reveal">
           <div className="kicker">How it works</div>
           <h2>
-            Three steps. <span className="dim">Ninety seconds.</span>
+            Three steps. <span className="dim">Then just chat.</span>
           </h2>
         </div>
         <div className="timeline">

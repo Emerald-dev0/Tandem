@@ -8,7 +8,7 @@ export function Icon({
   className,
   style,
 }: {
-  name: IconName | string;
+  name: IconName;
   className?: string;
   style?: CSSProperties;
 }) {
@@ -18,7 +18,7 @@ export function Icon({
       style={style}
       viewBox="0 0 24 24"
       aria-hidden="true"
-      dangerouslySetInnerHTML={{ __html: iconPaths[name as IconName] ?? "" }}
+      dangerouslySetInnerHTML={{ __html: iconPaths[name] }}
     />
   );
 }

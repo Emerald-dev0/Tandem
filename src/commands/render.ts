@@ -37,13 +37,15 @@ export async function cmdService(ctx: Context, args: string[]) {
 export async function cmdCreateService(ctx: Context, args: string[]) {
   const [name, repo, branch] = args;
   if (!name || !repo) return ctx.reply("Usage: /create-service <name> <github-owner/repo> [branch]");
-  await withProvider(ctx, "render", "services.create", async (conn) => {
-    const s = await rd.createService(conn.token, {
-      name,
-      repo: `https://github.com/${repo.replace(/^https?:\/\/github\.com\//, "")}`,
-      branch,
+  return askConfirm(ctx, `svc:${name}`, `Create Render service <b>${escapeHtml(name)}</b> from ${escapeHtml(repo)} on the paid starter plan? This can cost money.`, "✅ Yes, create it", async () => {
+    await withProvider(ctx, "render", "services.create", async (conn) => {
+      const s = await rd.createService(conn.token, {
+        name,
+        repo: `https://github.com/${repo.replace(/^https?:\/\/github\.com\//, "")}`,
+        branch,
+      });
+      return `✅ Service <b>${escapeHtml(s.name)}</b> created${s.url ? ` — ${escapeHtml(s.url)}` : ""}.`;
     });
-    return `✅ Service <b>${escapeHtml(s.name)}</b> created${s.url ? ` — ${escapeHtml(s.url)}` : ""}.`;
   });
 }
 
@@ -76,7 +78,7 @@ export function register(bot: Telegraf) {
   const soon = (ctx: Context) => comingSoon(ctx, "Render");
   bot.command("services", soon);
   bot.command("service", soon);
-  bot.command("create-service", soon);
+  bot.command(["create-service", "create_service"], soon);
   bot.command("restart", soon);
-  bot.command("service-status", soon);
+  bot.command(["service-status", "service_status"], soon);
 }

@@ -12,7 +12,7 @@ export function PhoneMock() {
           <div className="tg-name">
             Tandem <span className="bot-tag">BOT</span>
           </div>
-          <div className="tg-status">bot · replies instantly</div>
+          <div className="tg-status">bot · online</div>
         </div>
       </div>
       <div className="tg-chat">

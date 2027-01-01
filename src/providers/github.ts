@@ -12,7 +12,7 @@
 
 import { createSign } from "node:crypto";
 import { config } from "../config.js";
-import { pfetch, ProviderError, parseRepo } from "./http.js";
+import { pfetch, ProviderError, parseRepo, positiveId, mapError } from "./http.js";
 import type { ValidationResult } from "./index.js";
 
 export interface GithubConn {
@@ -36,11 +36,23 @@ function signAppJwt(): string {
 }
 
 const installTokenCache = new Map<number, { token: string; expiresAt: number }>();
+const installTokenInflight = new Map<number, Promise<string>>();
 
 async function mintInstallationToken(installationId: number): Promise<string> {
+  if (!Number.isInteger(installationId) || installationId <= 0)
+    throw new ProviderError("Invalid GitHub App installation id.");
   const cached = installTokenCache.get(installationId);
   if (cached && cached.expiresAt > Date.now() + 120_000) return cached.token;
+  const inflight = installTokenInflight.get(installationId);
+  if (inflight) return inflight;
+  const promise = mintInstallationTokenUncached(installationId).finally(() =>
+    installTokenInflight.delete(installationId)
+  );
+  installTokenInflight.set(installationId, promise);
+  return promise;
+}
 
+async function mintInstallationTokenUncached(installationId: number): Promise<string> {
   const jwt = signAppJwt();
   const data = await pfetch(`${API}/app/installations/${installationId}/access_tokens`, jwt, {
     method: "POST",
@@ -48,6 +60,7 @@ async function mintInstallationToken(installationId: number): Promise<string> {
     headers: { Accept: "application/vnd.github+json" },
   });
   const token = data.token as string;
+  if (installTokenCache.size > 100) installTokenCache.clear();
   installTokenCache.set(installationId, {
     token,
     expiresAt: data.expires_at ? new Date(data.expires_at).getTime() : Date.now() + 3600_000,
@@ -72,10 +85,16 @@ export async function githubAccessToken(conn: GithubConn): Promise<string> {
 
 // ── Validation / identity ───────────────────────────────────────────
 
-export async function validateGithub(token: string): Promise<ValidationResult> {
-  // app_install blob: validate by minting an installation token.
+export async function validateGithub(
+  token: string,
+  opts: { allowAppInstall?: boolean } = {}
+): Promise<ValidationResult> {
+  // A pasted JSON blob must never trigger installation-token minting:
+  // only the OAuth callback path may validate an app_install blob.
   let bearer = token;
   if (token.startsWith("{")) {
+    if (!opts.allowAppInstall)
+      return { ok: false, error: "Paste the token itself, not JSON. Use /connect github for the GitHub App flow." };
     try {
       bearer = await githubAccessToken({ authType: "app_install", token });
     } catch (err) {
@@ -124,6 +143,10 @@ export async function listRepos(
     `${API}/user/repos?sort=pushed&direction=desc&per_page=${perPage}&page=${Math.max(1, page)}&affiliation=owner,collaborator,organization_member`,
     { raw: true }
   );
+  if (!res.ok) {
+    const errData = await res.json().catch(() => ({}));
+    throw mapError(res.status, errData, `${API}/user/repos`);
+  }
   const parsed = (await res.json()) as unknown;
   const rows = Array.isArray(parsed) ? (parsed as any[]) : [];
   const link = typeof res.headers?.get === "function" ? (res.headers.get("link") ?? "") : "";
@@ -181,12 +204,19 @@ export async function getRepo(conn: GithubConn, full: string) {
   };
 }
 
+function safeFilePath(path: string): string {
+  const segments = String(path ?? "").split("/").filter(Boolean);
+  if (!segments.length || segments.some((seg) => seg === "." || seg === ".."))
+    throw new ProviderError("Invalid file path.");
+  return segments.map(encodeURIComponent).join("/");
+}
+
 export async function getFile(conn: GithubConn, full: string, path: string, ref?: string) {
   const repo = parseRepo(full);
   if (!repo) throw new ProviderError(`"${full}" isn't in owner/name form.`);
   const token = await githubAccessToken(conn);
   const q = ref ? `?ref=${encodeURIComponent(ref)}` : "";
-  const f = await gh(token, `${API}/repos/${repo.owner}/${repo.repo}/contents/${path.split("/").map(encodeURIComponent).join("/")}${q}`);
+  const f = await gh(token, `${API}/repos/${repo.owner}/${repo.repo}/contents/${safeFilePath(path)}${q}`);
   const text = f.encoding === "base64"
     ? Buffer.from(String(f.content).replace(/\n/g, ""), "base64").toString("utf8")
     : String(f.content ?? "");
@@ -204,7 +234,7 @@ export async function commitFile(
   const repo = parseRepo(full);
   if (!repo) throw new ProviderError(`"${full}" isn't in owner/name form.`);
   const token = await githubAccessToken(conn);
-  const url = `${API}/repos/${repo.owner}/${repo.repo}/contents/${path.split("/").map(encodeURIComponent).join("/")}`;
+  const url = `${API}/repos/${repo.owner}/${repo.repo}/contents/${safeFilePath(path)}`;
   const body: Record<string, unknown> = {
     message,
     content: Buffer.from(content, "utf8").toString("base64"),
@@ -263,6 +293,7 @@ export async function createPR(conn: GithubConn, full: string, title: string, he
 }
 
 export async function mergePR(conn: GithubConn, full: string, number: number, method: "merge" | "squash" | "rebase" = "squash") {
+  if (!positiveId(number)) throw new ProviderError("Invalid pull request number.");
   const repo = parseRepo(full);
   if (!repo) throw new ProviderError(`"${full}" isn't in owner/name form.`);
   const token = await githubAccessToken(conn);
@@ -388,7 +419,17 @@ export async function ensureRepoWebhook(
   const token = await githubAccessToken(conn);
   const hooks = await gh(token, `${API}/repos/${repo.owner}/${repo.repo}/hooks?per_page=50`);
   const existing = (hooks as any[]).find((h) => h.config?.url === webhookUrl);
-  if (existing) return { created: false, hookId: existing.id };
+  if (existing) {
+    const wantEvents = events.length ? events : ["push", "pull_request", "issues", "deployment", "workflow_run", "release"];
+    const sameEvents = JSON.stringify([...(existing.events ?? [])].sort()) === JSON.stringify([...wantEvents].sort());
+    if (!existing.active || !sameEvents) {
+      await gh(token, `${API}/repos/${repo.owner}/${repo.repo}/hooks/${existing.id}`, {
+        method: "PATCH",
+        body: { active: true, events: wantEvents, config: { url: webhookUrl, content_type: "json", secret } },
+      });
+    }
+    return { created: false, hookId: existing.id };
+  }
   const hook = await gh(token, `${API}/repos/${repo.owner}/${repo.repo}/hooks`, {
     method: "POST",
     body: {
@@ -466,6 +507,7 @@ export async function getCommit(conn: GithubConn, full: string, sha: string) {
 }
 
 export async function getPR(conn: GithubConn, full: string, number: number) {
+  if (!positiveId(number)) throw new ProviderError("Invalid pull request number.");
   const repo = parseRepo(full);
   if (!repo) throw new ProviderError(`"${full}" isn't in owner/name form.`);
   const token = await githubAccessToken(conn);
@@ -486,6 +528,7 @@ export async function getPR(conn: GithubConn, full: string, number: number) {
 }
 
 export async function commentPR(conn: GithubConn, full: string, number: number, body: string) {
+  if (!positiveId(number)) throw new ProviderError("Invalid pull request number.");
   const repo = parseRepo(full);
   if (!repo) throw new ProviderError(`"${full}" isn't in owner/name form.`);
   const token = await githubAccessToken(conn);
@@ -497,6 +540,7 @@ export async function commentPR(conn: GithubConn, full: string, number: number, 
 }
 
 export async function setPRState(conn: GithubConn, full: string, number: number, state: "open" | "closed") {
+  if (!positiveId(number)) throw new ProviderError("Invalid pull request number.");
   const repo = parseRepo(full);
   if (!repo) throw new ProviderError(`"${full}" isn't in owner/name form.`);
   const token = await githubAccessToken(conn);
@@ -508,6 +552,7 @@ export async function setPRState(conn: GithubConn, full: string, number: number,
 }
 
 export async function getIssue(conn: GithubConn, full: string, number: number) {
+  if (!positiveId(number)) throw new ProviderError("Invalid issue number.");
   const repo = parseRepo(full);
   if (!repo) throw new ProviderError(`"${full}" isn't in owner/name form.`);
   const token = await githubAccessToken(conn);
@@ -529,6 +574,7 @@ export async function commentIssue(conn: GithubConn, full: string, number: numbe
 }
 
 export async function setIssueState(conn: GithubConn, full: string, number: number, state: "open" | "closed") {
+  if (!positiveId(number)) throw new ProviderError("Invalid issue number.");
   const repo = parseRepo(full);
   if (!repo) throw new ProviderError(`"${full}" isn't in owner/name form.`);
   const token = await githubAccessToken(conn);
@@ -540,6 +586,7 @@ export async function setIssueState(conn: GithubConn, full: string, number: numb
 }
 
 export async function labelIssue(conn: GithubConn, full: string, number: number, labels: string[]) {
+  if (!positiveId(number)) throw new ProviderError("Invalid issue number.");
   const repo = parseRepo(full);
   if (!repo) throw new ProviderError(`"${full}" isn't in owner/name form.`);
   const token = await githubAccessToken(conn);
@@ -595,6 +642,7 @@ export async function deleteRepo(conn: GithubConn, full: string) {
 }
 
 export async function cancelRun(conn: GithubConn, full: string, runId: number) {
+  if (!positiveId(runId)) throw new ProviderError("Invalid run id.");
   const repo = parseRepo(full);
   if (!repo) throw new ProviderError(`"${full}" isn't in owner/name form.`);
   const token = await githubAccessToken(conn);
@@ -603,9 +651,22 @@ export async function cancelRun(conn: GithubConn, full: string, runId: number) {
 }
 
 export async function rerunRun(conn: GithubConn, full: string, runId: number) {
+  if (!positiveId(runId)) throw new ProviderError("Invalid run id.");
   const repo = parseRepo(full);
   if (!repo) throw new ProviderError(`"${full}" isn't in owner/name form.`);
   const token = await githubAccessToken(conn);
   await gh(token, `${API}/repos/${repo.owner}/${repo.repo}/actions/runs/${runId}/rerun`, { method: "POST", body: {} });
+  return true;
+}
+
+/** Remove Tandem's repo webhook (used by /unwatch when no watchers remain). */
+export async function deleteRepoWebhook(conn: GithubConn, full: string, webhookUrl: string): Promise<boolean> {
+  const repo = parseRepo(full);
+  if (!repo) throw new ProviderError(`"${full}" isn't in owner/name form.`);
+  const token = await githubAccessToken(conn);
+  const hooks = await gh(token, `${API}/repos/${repo.owner}/${repo.repo}/hooks?per_page=50`);
+  const existing = (hooks as any[]).find((h) => h.config?.url === webhookUrl);
+  if (!existing) return false;
+  await gh(token, `${API}/repos/${repo.owner}/${repo.repo}/hooks/${existing.id}`, { method: "DELETE" });
   return true;
 }

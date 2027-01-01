@@ -54,9 +54,11 @@ export async function cmdDnsAdd(ctx: Context, args: string[]) {
   if (!zone || !type || !name || !content) {
     return ctx.reply("Usage: /dns-add <domain> <TYPE> <name> <content> [proxied]\nExample: /dns-add example.com CNAME www example.com proxied");
   }
-  await withProvider(ctx, "cloudflare", "dns.add", async (conn) => {
-    const r = await cf.addDns(conn.token, zone, type, name, content, (proxied ?? "").toLowerCase() === "proxied");
-    return `✅ DNS added: <code>${escapeHtml(r.type)}</code> ${escapeHtml(r.name)} → ${escapeHtml(r.content)} <i>#${escapeHtml(r.id.slice(0, 8))}</i>`;
+  return askConfirm(ctx, `dnsadd:${zone}:${name}`, `Add DNS <code>${escapeHtml(type.toUpperCase())}</code> ${escapeHtml(name)} → ${escapeHtml(content)} in <b>${escapeHtml(zone)}</b>?`, "✅ Yes, add it", async () => {
+    await withProvider(ctx, "cloudflare", "dns.add", async (conn) => {
+      const r = await cf.addDns(conn.token, zone, type, name, content, (proxied ?? "").toLowerCase() === "proxied");
+      return `✅ DNS added: <code>${escapeHtml(r.type)}</code> ${escapeHtml(r.name)} → ${escapeHtml(r.content)} <i>#${escapeHtml(r.id.slice(0, 8))}</i>`;
+    });
   });
 }
 
@@ -70,20 +72,24 @@ export async function cmdDnsUpdate(ctx: Context, args: string[]) {
     const target = records.find((r) => r.id.startsWith(idPrefix));
     if (!target) return `No record starting with "${escapeHtml(idPrefix)}" in ${escapeHtml(zone)}.`;
     const [type, name, content, proxied] = rest;
-    const r = await cf.updateDns(conn.token, zone, target.id, {
-      type,
-      name,
-      content,
-      proxied: (proxied ?? "").toLowerCase() === "proxied",
+    await askConfirm(ctx, `dnsupd:${zone}:${target.id.slice(0, 8)}`, `Update DNS ${escapeHtml(target.name)} → <code>${escapeHtml(type.toUpperCase())}</code> ${escapeHtml(name)} → ${escapeHtml(content)}?`, "✅ Yes, update it", async () => {
+      await withProvider(ctx, "cloudflare", "dns.update", async (c2) => {
+        const r = await cf.updateDns(c2.token, zone, target.id, {
+          type,
+          name,
+          content,
+          proxied: (proxied ?? "").toLowerCase() === "proxied",
+        });
+        return `✅ Updated: <code>${escapeHtml(r.type)}</code> ${escapeHtml(r.name)} → ${escapeHtml(r.content)}`;
+      });
     });
-    return `✅ Updated: <code>${escapeHtml(r.type)}</code> ${escapeHtml(r.name)} → ${escapeHtml(r.content)}`;
   });
 }
 
 export async function cmdDnsDelete(ctx: Context, args: string[]) {
   const [zone, idPrefix] = args;
   if (!zone || !idPrefix) return ctx.reply("Usage: /dns-delete <domain> <id-prefix>\n(id prefixes are shown by /dns)");
-  await withProvider(ctx, "cloudflare", "dns.delete", async (conn) => {
+  await withProvider(ctx, "cloudflare", "dns.list", async (conn) => {
     const records = await cf.listDns(conn.token, zone);
     const target = records.find((r) => r.id.startsWith(idPrefix));
     if (!target) return `No record starting with "${escapeHtml(idPrefix)}" in ${escapeHtml(zone)}.`;
@@ -161,11 +167,11 @@ export function register(bot: Telegraf) {
   bot.command("zones", soon);
   bot.command("zone", soon);
   bot.command("dns", soon);
-  bot.command("dns-add", soon);
-  bot.command("dns-update", soon);
-  bot.command("dns-delete", soon);
-  bot.command("dns-check", soon);
-  bot.command("dns-import", soon);
-  bot.command("zone-settings", soon);
+  bot.command(["dns-add", "dns_add"], soon);
+  bot.command(["dns-update", "dns_update"], soon);
+  bot.command(["dns-delete", "dns_delete"], soon);
+  bot.command(["dns-check", "dns_check"], soon);
+  bot.command(["dns-import", "dns_import"], soon);
+  bot.command(["zone-settings", "zone_settings"], soon);
   bot.command("purge", soon);
 }

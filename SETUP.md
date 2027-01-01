@@ -21,16 +21,16 @@ No prior bot experience needed. Total time: ~10 minutes.
 
 | Phase | What | Status |
 |---|---|---|
-| 1 | Telegram foundation — bot, /start, /help, menus, accounts | ✅ **You are here** |
-| 2 | Integration framework — secure connections, encrypted credentials | Next |
-| 3 | GitHub — repos, files, branches, PRs | |
-| 4 | Vercel — projects, deployments, domains | |
-| 5 | Cloudflare — zones, DNS | |
-| 6 | Render — services, deployments | |
-| 7 | Natural language — "create a repo called X" | |
-| 8 | Workflow orchestration — multi-step tasks | |
-| 9 | Monitoring & notifications | |
-| 10 | Production hardening | |
+| 1 | Telegram foundation — bot, /start, /help, menus, accounts | ✅ Done |
+| 2 | Integration framework — secure connections, encrypted credentials | ✅ Done |
+| 3 | GitHub — repos, files, branches, PRs | ✅ Done |
+| 4 | Vercel — projects, deployments, domains | ✅ Done |
+| 5 | Cloudflare — zones, DNS | Built, held back (ENABLE_CLOUDFLARE) |
+| 6 | Render — services, deployments | Built, held back (ENABLE_RENDER) |
+| 7 | Natural language — "create a repo called X" | ✅ Done |
+| 8 | Workflow orchestration — multi-step tasks | ✅ Done |
+| 9 | Monitoring & notifications | ✅ Done |
+| 10 | Production hardening | ✅ Done |
 
 ---
 
@@ -50,7 +50,7 @@ No prior bot experience needed. Total time: ~10 minutes.
 
 ## Step 2 — Run Tandem on your laptop (3 minutes)
 
-You need [Node.js 18+](https://nodejs.org) installed. Then:
+You need [Node.js 20.9+](https://nodejs.org) installed (22 LTS recommended). Then:
 
 ```bash
 cd Tandem
@@ -68,7 +68,7 @@ BOT_MODE=polling
 Start the bot:
 
 ```bash
-npm run dev
+npm run dev:bot
 ```
 
 You should see:
@@ -88,9 +88,9 @@ You should see:
    Infrastructure, Activity, Settings**.
 5. Try `/help`, `/status`, `/profile`, `/connect`.
 
-Everything works — the provider features (creating repos, deploying, DNS)
-are stubs for now and will light up phase by phase. That's intentional:
-we build the foundation first, then plug in real integrations.
+GitHub and Vercel features are live once you connect them with /connect.
+Cloudflare and Render are built but held back ("coming soon") unless
+ENABLE_CLOUDFLARE / ENABLE_RENDER are set.
 
 > **Keep the terminal running** while you test. Press `Ctrl+C` to stop the bot.
 > In polling mode the bot must be running to receive messages.
@@ -123,7 +123,7 @@ we build the foundation first, then plug in real integrations.
 
 ### Option 1 — Vercel ⭐ (recommended: no card, no local, free forever)
 
-Tandem runs as a Vercel serverless function (`api/telegram.js`). Telegram
+Tandem runs as a Next.js app on Vercel; the bot webhook is `pages/api/telegram.js`. Telegram
 pushes messages to it via webhook — it wakes up, replies, then sleeps.
 You never run anything on your computer.
 
@@ -134,23 +134,29 @@ You never run anything on your computer.
 2. Click **Add New → Project**.
 3. **Import** this GitHub repo (`Tandem`).
 4. Vercel auto-detects the settings (from `vercel.json`):
-   - Framework: **Other**
+   - Framework: **Next.js**
    - Build Command: `npm run build` ✅ (already set)
-   - Install Command: `npm install` ✅
+   - Install Command: `npm ci` ✅
 5. Click **Environment Variables** and add:
    - `BOT_TOKEN` = your token from @BotFather
    - `BOT_MODE` = `webhook`
-   - *(Leave `WEBHOOK_URL` empty — Vercel fills it in automatically.)*
+   - `TELEGRAM_WEBHOOK_SECRET` = a long random secret (required; unverified deliveries are rejected)
+   - `ENCRYPTION_KEY` = 64 hex chars, generated outside chat (see .env.example)
+   - `DATABASE_URL` = Neon Postgres connection string (Storage tab)
+   - `OWNER_TELEGRAM_ID` = your numeric Telegram ID (or `ALLOW_PUBLIC=true` to open it)
+   - `GITHUB_WEBHOOK_SECRET` + `CRON_SECRET` = long random secrets
+   - *(Leave `WEBHOOK_URL` empty — the production domain is auto-detected.)*
 6. Click **Deploy**. Wait ~1 minute. Vercel gives you a URL like
    `https://tandem-xyz.vercel.app`.
-7. **Verify:** open that URL in your browser — you should see
-   `{"ok": true, "service": "Tandem", ...}`. That means it's alive! ✅
+7. **Verify:** open `https://your-app.vercel.app/api` — you should see
+   `{"ok": true, "service": "Tandem", ...}`. The root URL is the landing page.
 8. **Test the bot:** open Telegram, find your bot, send `/start`.
    The first message may take 2–3 seconds (cold start) — after that it's fast.
 
-> **How it works:** On first deploy, Tandem automatically tells Telegram
-> "send all messages to `https://your-app.vercel.app/api/telegram`".
-> No manual webhook setup needed.
+> **How it works:** the webhook registers on the first authenticated setup
+> request (`GET /api/telegram` with the `x-tandem-setup-secret` header set to
+> your `SETUP_SECRET`/`CRON_SECRET`), pointing Telegram at
+> `https://your-app.vercel.app/api/telegram` with your webhook secret.
 
 **Updating later:** push code to GitHub → Vercel auto-deploys. Done.
 
@@ -203,7 +209,7 @@ region, create the free server, connect via SSH, and run Tandem with PM2.
 ```bash
 npm install
 cp .env.example .env   # paste BOT_TOKEN
-npm run dev
+npm run dev:bot
 ```
 
 ### Option 6 — Fly.io (needs a card + CLI — skip for now)
@@ -217,59 +223,63 @@ fly deploy
 
 ---
 
-## Step 5 — Phase 2 setup: persistence + vault (2 minutes, no card)
+## Step 5 — Persistence + vault (2 minutes, no card)
 
-Phase 2 adds encrypted credential storage so Tandem can connect GitHub/Vercel/Cloudflare/Render.
+Encrypted credential storage lets Tandem connect GitHub/Vercel (Cloudflare/Render held back).
 Two free additions to your Vercel project — both from the dashboard:
 
-### 1. Persistent storage (Upstash Redis — free, no card)
+### 1. Persistent storage (Neon Postgres preferred; Upstash Redis also works)
 
-1. Vercel → your Tandem project → **Storage** tab → **Create** → **Upstash Redis** (Free plan)
-2. Click **Connect** — Vercel injects `UPSTASH_REDIS_REST_URL` + `UPSTASH_REDIS_REST_TOKEN` automatically
+1. Vercel → your Tandem project → **Storage** tab → **Create** → **Neon Postgres**
+2. Click **Connect** — Vercel injects `DATABASE_URL` / `POSTGRES_URL` automatically
+   (Upstash Redis also works: it injects `UPSTASH_REDIS_REST_URL` + `UPSTASH_REDIS_REST_TOKEN`.)
 3. **Redeploy** so the bot picks them up
 
-Without this the bot still works, but accounts reset on every cold start.
+Production refuses in-memory storage unless `ALLOW_MEMORY_STORAGE=true`
+(accounts would reset on every cold start).
 
-### 2. Encryption key (the bot makes this one for you)
+### 2. Encryption key (generate it outside chat)
 
-1. In Telegram, send `/connect` → tap **🔐 Generate encryption key**
-2. Copy the key it shows you
-3. Vercel → Settings → Environment Variables → add `ENCRYPTION_KEY` = the key
-4. **Delete the key message in Telegram**, then **Redeploy**
+```bash
+node -e "console.log(require('crypto').randomBytes(32).toString('hex'))"
+```
 
-Done. Now `/connect github` (or vercel / cloudflare / render) works: paste a
+Add the output as `ENCRYPTION_KEY` in Vercel → Settings → Environment
+Variables, then **Redeploy**. Never share this key in chat.
+
+Done. Now `/connect github` (or vercel) works: paste a
 provider token, Tandem verifies it against the provider's API, encrypts it
 (AES-256-GCM) and stores it. `/connections` lists what's connected,
 `/disconnect` removes it.
 
 ---
 
-## Step 6 — What's next?
+## Step 6 — Try it
 
-Phase 2 is live. Next: **Phase 3 — GitHub**, so you can say
-"create a repo called my-app" in Telegram and it actually happens.
+Say "create a private repo called my-app" in Telegram, then
+"deploy my-app to vercel" (production deploys ask you to confirm first).
 
 ---
 
 ## Step 7 — ☀️ Morning checklist (everything the bot needs, ~15 min)
 
-Tandem now covers Phases 1–10: all four providers, natural language,
+Tandem covers GitHub + Vercel live (Cloudflare/Render held back), natural language,
 workflows, monitoring and hardening. It runs — it just needs your
 credentials. Work through this list when you wake up:
 
 ### A. Database — Neon Postgres (2 min, free, no card)
 
 1. Vercel → **Storage** → **Create** → **Neon** (Marketplace) → accept the free plan.
-2. Pick `tandem-kappa-three` as the project → it injects `POSTGRES_URL` /
+2. Pick your Tandem project → it injects `POSTGRES_URL` /
    `POSTGRES_URL_NON_POOLING` automatically. Nothing to paste.
 3. That's it — Tandem auto-creates its schema on first request.
 
 ### B. GitHub — best: GitHub App (5 min)
 
 1. GitHub → **Settings → Developer settings → GitHub Apps → New GitHub App**.
-2. **Callback URL**: `https://tandem-kappa-three.vercel.app/api/oauth/callback`
+2. **Callback URL**: `https://<your-domain>/api/oauth/callback`
    **Setup URL**: same as callback.
-3. **Webhook URL**: `https://tandem-kappa-three.vercel.app/api/webhooks/github`
+3. **Webhook URL**: `https://<your-domain>/api/webhooks/github`
    + pick any webhook secret (save it as `GITHUB_WEBHOOK_SECRET` in Vercel).
 4. Permissions: *Contents: RW, Pull requests: RW, Issues: RW, Actions: RW,
    Metadata: R, Administration: RW (for repo webhooks), Webhooks: RW*.
@@ -284,7 +294,7 @@ credentials. Work through this list when you wake up:
 ### C. Vercel OAuth (3 min)
 
 1. vercel.com → **Settings → OAuth Apps → Create**.
-2. Redirect URL: `https://tandem-kappa-three.vercel.app/api/oauth/callback`
+2. Redirect URL: `https://<your-domain>/api/oauth/callback`
 3. Scopes: deployments (RW), projects (R), env (RW).
 4. Copy **Client ID** → `OAUTH_VERCEL_CLIENT_ID`, **Secret** → `OAUTH_VERCEL_CLIENT_SECRET`.
    (Fallback: just paste a Vercel token in the bot — works today.)
@@ -292,7 +302,7 @@ credentials. Work through this list when you wake up:
 ### D. Cloudflare (3 min)
 
 1. dash.cloudflare.com → **My Profile → API Tokens → OAuth Apps → Create**.
-2. Redirect URL: `https://tandem-kappa-three.vercel.app/api/oauth/callback`
+2. Redirect URL: `https://<your-domain>/api/oauth/callback`
 3. Scopes: `user:read`, `zone:read`, `zone:write`.
 4. → `OAUTH_CLOUDFLARE_CLIENT_ID` / `OAUTH_CLOUDFLARE_CLIENT_SECRET`.
    (Fallback: create a scoped API token with the same permissions and paste it in the bot.)
@@ -315,21 +325,21 @@ Then **Redeploy** once. Send the bot `/diagnose` — every line should be green.
 
 ## Step 8 — 🌐 Use your own domain (optional)
 
-Want `tandem.oluwadaredaniel.me` instead of `tandem-kappa-three.vercel.app`? Takes ~5 minutes:
+Want `<your-custom-domain>` instead of `<your-domain>`? Takes ~5 minutes:
 
-1. Vercel → your project → **Settings → Domains** → add `tandem.oluwadaredaniel.me`
-2. At the DNS provider where `oluwadaredaniel.me` lives, add the record Vercel shows
+1. Vercel → your project → **Settings → Domains** → add `<your-custom-domain>`
+2. At the DNS provider where `<your-domain>` lives, add the record Vercel shows
    (for a subdomain it's `CNAME  tandem  →  cname.vercel-dns.com`)
 3. Vercel → **Settings → Environment Variables**: set
-   `WEBHOOK_URL=https://tandem.oluwadaredaniel.me` → **Redeploy**
+   `WEBHOOK_URL=https://<your-custom-domain>` → **Redeploy**
 
 That's it. The bot re-registers its Telegram webhook automatically on the next
 deploy, and OAuth callbacks + GitHub webhooks follow the same base URL.
 
 💡 When you create the OAuth apps (Step 7), use
-`https://tandem.oluwadaredaniel.me/api/oauth/callback` as the redirect URL so
+`https://<your-custom-domain>/api/oauth/callback` as the redirect URL so
 everything points at the pretty domain from day one. Same for the GitHub App's
-webhook URL: `https://tandem.oluwadaredaniel.me/api/webhooks/github`.
+webhook URL: `https://<your-custom-domain>/api/webhooks/github`.
 
 ---
 
@@ -338,7 +348,7 @@ webhook URL: `https://tandem.oluwadaredaniel.me/api/webhooks/github`.
 | Problem | Fix |
 |---|---|
 | `BOT_TOKEN is not set` | Create `.env` from `.env.example` and paste your token |
-| Bot doesn't reply | Is `npm run dev` still running? Did you message the right bot? |
+| Bot doesn't reply | Is `npm run dev:bot` still running? Did you message the right bot? |
 | `401 Unauthorized` | Token was copied wrong — regenerate one via BotFather `/revoke` |
 | Bot replies twice | Another copy of the bot is running somewhere — stop it |
-| `npm: command not found` | Install Node.js 18+ from nodejs.org |
+| `npm: command not found` | Install Node.js 20.9+ from nodejs.org |

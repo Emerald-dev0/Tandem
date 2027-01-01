@@ -17,12 +17,15 @@ export default function Page() {
         <i className="a3" />
       </div>
       <CursorGlow />
+      <a className="skip-link" href="#main">Skip to content</a>
       <Nav />
-      <Hero />
-      <Marquee />
-      <Features />
-      <Steps />
-      <CtaPanel />
+      <main id="main">
+        <Hero />
+        <Marquee />
+        <Features />
+        <Steps />
+        <CtaPanel />
+      </main>
       <Footer />
       <ScrollReveal />
     </>

@@ -5,8 +5,9 @@
  * consent screen (or the GitHub App install page).
  */
 
-import { buildAuthorizeUrl } from "../../../dist/oauth.js";
-import { consumeOAuthState, saveOAuthState } from "../../../dist/store.js";
+import { buildAuthorizeUrl, storageProvider } from "../../../dist/oauth.js";
+import { peekOAuthState } from "../../../dist/store.js";
+import { providerEnabled } from "../../../dist/config.js";
 
 const VALID = new Set(["github", "github_app", "vercel", "cloudflare"]);
 
@@ -20,19 +21,19 @@ export default async function handler(req, res) {
       return res.status(400).send(html("Missing or unknown provider"));
     }
 
-    // Re-save to refresh TTL, but only if the nonce really exists (bot created it).
-    const existing = await consumeOAuthState(state);
-    if (!existing) {
+    // Peek only: start must not consume the state or extend its TTL.
+    // The provider is bound to the state record, not the query string.
+    const existing = await peekOAuthState(state);
+    if (!existing || existing.provider !== provider || !providerEnabled(storageProvider(provider))) {
       return res.status(400).send(html("This connect link expired or was already used. Send /connect again in Telegram."));
     }
-    await saveOAuthState(state, existing.userId, existing.provider);
 
     const url = buildAuthorizeUrl(provider, state);
     res.writeHead(302, { Location: url });
     return res.end();
   } catch (err) {
-    console.error("oauth start error:", err);
-    return res.status(500).send(html(`Something went wrong: ${err.message ?? err}`));
+    console.error("oauth start error:", err?.name ?? "error");
+    return res.status(500).send(html("Something went wrong. Send /connect again in Telegram."));
   }
 }
 

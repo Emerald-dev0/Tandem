@@ -3,55 +3,82 @@
 ## Credential handling
 
 - **Encryption at rest.** Every provider token is encrypted with AES-256-GCM
-  (`ENCRYPTION_KEY`, 32 random bytes) before it touches storage. Decryption
-  happens only inside a provider call, in memory, for the duration of that call.
-- **Never echoed.** Tokens are never written back to chat. The bot actively
-  detects accidental secret pastes (`looksSecret`) and warns instead of
-  processing them. When you connect via token paste, the bot tries to delete
-  your message immediately.
-- **Token messages.** If deletion fails (e.g. privacy-mode edge cases), the bot
-  reminds you to delete the message yourself.
-- **Revoke any time.** `/disconnect <provider>` deletes the encrypted record.
-  Rotating the token at the provider is also safe — the bot validates before use.
+  (`ENCRYPTION_KEY`, 32 random bytes) before it touches storage, bound with
+  AAD to the owning Telegram user and provider so ciphertext cannot be
+  transplanted between accounts. Decryption happens only inside a provider
+  call, in memory.
+- **Generate `ENCRYPTION_KEY` outside chat** and store it only in the
+  deployment environment. The bot's key-generation button is owner-only and
+  private-chat-only; a key seen by anyone else must not be used.
+- **Never echoed.** Tokens are never written back to chat. Suspected secret
+  pastes are deleted where possible and warned about, never processed or
+  repeated. Token intake only starts after the user taps "paste a token",
+  expires after 10 minutes, and if the token message cannot be deleted the
+  token is **not** saved.
+- **Env values** are collected the same way (`/env set <project> <key>` asks
+  privately); values in slash commands are refused.
+- **Revoke any time.** `/disconnect <provider>` deletes the encrypted record
+  after confirmation. Rotating the token at the provider is also safe.
 
-## OAuth / least privilege
+## Access control
 
-- Preferred connect path is a real OAuth / GitHub-App login flow, so Tandem only
-  receives the scopes it needs (see `/permissions`):
-  - GitHub: `repo workflow read:org user` (or an installation limited to chosen repos)
-  - Vercel: deployments/projects read+write, env read+write
-  - Cloudflare: `user:read zone:read zone:write`
-  - Render: API key scoped to your account
-- OAuth state is a **single-use nonce** with a 15-minute TTL, stored server-side
-  and deleted on first use — no CSRF, no replay.
-- PATs remain supported as an explicit fallback, stored under the same
-  encryption as OAuth tokens.
+- **Private chats only.** Group/channel updates are dropped: tokens,
+  confirmations and provider data must never land in a group.
+- Production fails closed unless `OWNER_TELEGRAM_ID`,
+  `OWNER_TELEGRAM_USERNAME`, `TELEGRAM_ALLOWED_USER_IDS`, or explicit
+  `ALLOW_PUBLIC=true` is set. Prefer the immutable numeric ID; usernames can
+  change hands.
+- Confirmation buttons are bound to the requesting user and chat, expire in
+  10 minutes, and run at most once.
+
+## OAuth / permissions
+
+- Preferred connect path is OAuth / GitHub-App login:
+  - GitHub OAuth: `repo workflow read:org read:user` (broad; the GitHub App
+    install limited to chosen repos is preferred). Repo deletion via a PAT
+    also needs `delete_repo`.
+  - GitHub App: user authorization is required during installation, and the
+    installation is bound only if it belongs to that GitHub user.
+  - Vercel: scopes are whatever the OAuth app is configured with.
+  - Cloudflare: `user:read zone:read zone:write` (held back by default).
+  - Render: account API key (held back by default).
+- OAuth state is a 128-bit single-use nonce, stored hashed, 15-minute TTL,
+  bound to one provider, consumed atomically. No state, no callback.
+- PKCE is not yet implemented; the confidential client secret plus
+  single-use state is the current defence. Treat connect links as secrets.
 
 ## Transport & endpoints
 
-- Everything runs over HTTPS on Vercel; the bot webhook accepts only Telegram
-  deliveries (optionally verified with `TELEGRAM_WEBHOOK_SECRET`).
-- `/api/webhooks/github` verifies `X-Hub-Signature-256` (HMAC-SHA256) when
-  `GITHUB_WEBHOOK_SECRET` is set — unsigned/invalid deliveries are rejected.
-- `/api/cron/digest` requires `Authorization: Bearer ${CRON_SECRET}`.
+- `POST /api/telegram` verifies `x-telegram-bot-api-secret-token`
+  timing-safely before parsing; production without
+  `TELEGRAM_WEBHOOK_SECRET` refuses deliveries. Update IDs are deduplicated.
+  Public `GET /api/telegram` returns only a minimal health body; setup and
+  diagnostics need the `x-tandem-setup-secret` header.
+- `/api/webhooks/github` requires `GITHUB_WEBHOOK_SECRET` and verifies
+  `X-Hub-Signature-256`; unsigned deliveries are rejected and delivery IDs
+  are deduplicated.
+- `/api/cron/digest` requires `Authorization: Bearer ${CRON_SECRET}`
+  (timing-safe compare, GET/POST only).
+- Provider tokens are sent only in `Authorization` headers to an allowlist
+  of provider HTTPS hosts. Error responses to callers are generic; logs do
+  not include message or token contents.
 
 ## Destructive operations
 
-- Deleting env vars, deleting DNS records, purging caches and restarting
-  services all require an explicit inline-button confirmation. Plain-text
-  commands never execute destructive actions silently.
+- Production deploys/restores/promotes, deletions, env/domain/DNS writes,
+  workflow triggers, service creation and connection removal require an
+  inline-button confirmation from the same user in the same private chat.
 - Rate limits: 15 messages / 10 s per user, 45 provider calls / min,
-  6 heavy operations / min.
+  6 destructive confirmations / min. Limits are per warm serverless
+  instance, not global across instances.
 
-## Trust boundaries
+## Known limits
 
-- The bot never sends messages to anyone who didn't message it first, except
-  webhook-triggered alerts and the daily digest — both user-toggleable
-  (`/notifications`, `/digest`).
-- Optional `OWNER_TELEGRAM_USERNAME` makes the instance single-operator.
-- Secrets and `.env` are gitignored; rotate `ENCRYPTION_KEY` and all tokens if
-  they ever leak (the vault is useless without `ENCRYPTION_KEY`, so store that
-  one in Vercel only).
+- Confirmations live in process memory (closures). On serverless, a
+  confirmation created on one instance may expire on another; the user
+  retries. It can never execute for a different user.
+- No PKCE yet (above). No key-rotation path for `ENCRYPTION_KEY` yet:
+  rotating it makes stored connections unreadable, so users must reconnect.
 
 ## Reporting
 

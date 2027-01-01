@@ -10,10 +10,10 @@ const API = "https://api.vercel.com";
 
 /** Optional team scope (VERCEL_TEAM_ID) — personal account if absent. */
 function teamQuery(): string {
-  return process.env.VERCEL_TEAM_ID ? `?teamId=${process.env.VERCEL_TEAM_ID}` : "";
+  return process.env.VERCEL_TEAM_ID ? `?teamId=${encodeURIComponent(process.env.VERCEL_TEAM_ID)}` : "";
 }
 function teamSep(base: string): string {
-  return process.env.VERCEL_TEAM_ID ? `${base}${base.includes("?") ? "&" : "?"}teamId=${process.env.VERCEL_TEAM_ID}` : base;
+  return process.env.VERCEL_TEAM_ID ? `${base}${base.includes("?") ? "&" : "?"}teamId=${encodeURIComponent(process.env.VERCEL_TEAM_ID)}` : base;
 }
 
 export async function validateVercel(token: string): Promise<ValidationResult> {
@@ -116,7 +116,7 @@ export async function listDeployments(token: string, project?: string, limit = 1
   let url = teamSep(`${API}/v6/deployments?limit=${limit}`);
   if (project) {
     const p = await pfetch(teamSep(`${API}/v9/projects/${encodeURIComponent(project)}`), token);
-    url = teamSep(`${API}/v6/deployments?limit=${limit}&projectId=${p.id}`);
+    url = teamSep(`${API}/v6/deployments?limit=${limit}&projectId=${encodeURIComponent(p.id)}`);
   }
   const data = await pfetch(url, token);
   return (data.deployments ?? []).map((d: any) => ({
@@ -138,6 +138,8 @@ export async function getDeployment(token: string, idOrUrl: string) {
     createdAt: d.createdAt ?? undefined,
     meta: d.meta ?? {},
     errorMessage: d.errorMessage ?? undefined,
+    projectId: d.projectId ?? d.project?.id ?? undefined,
+    aliases: Array.isArray(d.alias) ? d.alias : [],
   };
 }
 
@@ -166,7 +168,7 @@ export async function setEnv(
 }
 
 export async function removeEnv(token: string, project: string, envId: string) {
-  await pfetch(teamSep(`${API}/v9/projects/${encodeURIComponent(project)}/env/${envId}`), token, {
+  await pfetch(teamSep(`${API}/v9/projects/${encodeURIComponent(project)}/env/${encodeURIComponent(envId)}`), token, {
     method: "DELETE",
   });
   return { removed: envId };

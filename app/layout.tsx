@@ -3,14 +3,25 @@ import type { ReactNode } from "react";
 import "./globals.css";
 
 export const metadata: Metadata = {
+  metadataBase: new URL(process.env.NEXT_PUBLIC_SITE_URL ?? "https://tandem-kappa-three.vercel.app"),
   title: "Tandem — Your dev stack. One chat.",
   description:
     "Tandem is your development ecosystem, connected in one place. Create repositories, ship deploys and manage infrastructure — directly from Telegram.",
+  alternates: { canonical: "/" },
   openGraph: {
     title: "Tandem — Your dev stack. One chat.",
     description:
       "Create repos, ship deploys and manage infrastructure — directly from Telegram.",
+    url: "/",
+    siteName: "Tandem",
+    type: "website",
   },
+  twitter: {
+    card: "summary",
+    title: "Tandem — Your dev stack. One chat.",
+    description: "Create repos, ship deploys and manage infrastructure — directly from Telegram.",
+  },
+  robots: { index: true, follow: true },
 };
 
 export const viewport: Viewport = {
@@ -36,7 +47,7 @@ export default function RootLayout({ children }: { children: ReactNode }) {
           rel="stylesheet"
         />
       </head>
-      <body>{children}</body>
+      <body><script dangerouslySetInnerHTML={{ __html: "document.documentElement.classList.add('js')" }} />{children}</body>
     </html>
   );
 }

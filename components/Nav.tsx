@@ -19,7 +19,7 @@ export function Nav() {
           className="btn btn-primary"
           href="https://t.me/tandem_devops_bot"
           target="_blank"
-          rel="noopener"
+          rel="noopener noreferrer"
         >
           <Icon name="tg" /> Open in Telegram
         </a>

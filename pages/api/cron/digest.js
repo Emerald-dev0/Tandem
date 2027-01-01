@@ -6,6 +6,7 @@
  * a summary of the last 24 hours.
  */
 
+import { timingSafeEqualStr } from "../../../dist/vault.js";
 import {
   listUserIds,
   getSettings,
@@ -36,9 +37,11 @@ async function send(userId, text) {
 export const config = { maxDuration: 60 };
 
 export default async function handler(req, res) {
+  if (req.method !== "GET" && req.method !== "POST")
+    return res.status(405).json({ ok: false, error: "GET or POST only" });
   const auth = String(req.headers.authorization ?? "");
   const secret = process.env.CRON_SECRET ?? "";
-  if (!secret || auth !== `Bearer ${secret}`) {
+  if (!secret || !timingSafeEqualStr(auth, `Bearer ${secret}`)) {
     return res.status(401).json({ ok: false, error: "unauthorized" });
   }
 
@@ -67,7 +70,7 @@ export default async function handler(req, res) {
         ``,
         `Watches: ${watches.length ? watches.map((w) => esc(w.repo)).join(", ") : "none"}`,
         tasks.length
-          ? `Workflows: ${tasks.map((t) => `${esc(t.workflow)} ${t.status}`).join(", ")}`
+          ? `Workflows: ${tasks.map((t) => `${esc(t.workflow)} ${esc(t.status)}`).join(", ")}`
           : ``,
         ``,
         `Send /activity for the full log.`,
@@ -76,9 +79,9 @@ export default async function handler(req, res) {
       await send(userId, lines.filter((l) => l !== "").join("\n"));
       sent++;
     }
-    return res.status(200).json({ ok: true, users: users.length, sent, bot: (await getBotUsername()) ?? null });
+    return res.status(200).json({ ok: true, sent });
   } catch (err) {
-    console.error("digest error:", err);
-    return res.status(500).json({ ok: false, error: err.message ?? String(err) });
+    console.error("digest error:", err?.name ?? "error");
+    return res.status(500).json({ ok: false, error: "digest failed" });
   }
 }

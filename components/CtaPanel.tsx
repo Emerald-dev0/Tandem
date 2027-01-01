@@ -14,9 +14,9 @@ export function CtaPanel() {
           className="btn btn-primary btn-lg"
           href="https://t.me/tandem_devops_bot"
           target="_blank"
-          rel="noopener"
+          rel="noopener noreferrer"
         >
-          <Icon name="tg" /> Start on Telegram — it&apos;s free
+          <Icon name="tg" /> Start on Telegram
         </a>
       </div>
     </div>
