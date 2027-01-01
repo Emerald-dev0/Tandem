@@ -4,14 +4,17 @@
 
 Tandem is a Telegram bot for developer operations. Create repositories,
 deploy applications, and manage infrastructure through slash commands,
-buttons, and a fixed set of plain-English phrases, powered by real
-provider APIs.
+buttons, and plain English, powered by real provider APIs.
 
-> Honest scope: there is no LLM and no planner. Plain-English input is
-> deterministic phrase matching (exact phrasings run, near misses get a
-> suggested phrasing), and workflows are fixed recipes, not generated
-> plans. What Tandem does run, it runs through your authorized
-> integrations and reports what actually happened.
+> Honest scope: the LLM layer is optional and off until you set a
+> provider key. Without one, plain-English input is deterministic
+> phrase matching (exact phrasings run, near misses get a suggested
+> phrasing). With one, the model only proposes a plan from Tandem's
+> action registry; code validates every step, and anything mutating,
+> destructive, or multi-step still needs your confirmation. Workflows
+> are fixed recipes, not generated plans. What Tandem does run, it
+> runs through your authorized integrations and reports what actually
+> happened.
 
 ## What works today
 
@@ -19,9 +22,14 @@ provider APIs.
   search, stars, forks, watches/alerts (OAuth, GitHub App install, or PAT).
 - **Vercel** - projects, production deploys, deployments, env vars, domains,
   logs, promote/cancel (OAuth or token).
-- **Plain-English phrases** - deterministic matching, not an LLM. Exact
-  phrasings like "create a private repo called my-app" and "deploy my-app
-  to vercel" run; anything else gets a suggestion or nothing.
+- **Plain-English phrases** - deterministic matching, always available.
+  Exact phrasings like "create a private repo called my-app" and "deploy
+  my-app to vercel" run; anything else gets a suggestion or nothing.
+- **Optional LLM layer** - off until you set a provider key. Free text
+  then routes to the LLM first, with a free-provider failover chain
+  (Gemini, Groq, OpenRouter, or your own OpenAI-compatible endpoint)
+  and deterministic phrases as the fallback. The model proposes plans
+  from the action registry only; see "Optional LLM layer" below.
 - **Workflows and monitoring** - fixed recipes (diagnose, ship-it,
   site-launch, morning brief), activity feed, GitHub watches and alerts,
   daily digest (08:00 UTC, opt in).
@@ -58,6 +66,35 @@ account to make it active, or disconnect just that account. There is
 no merging: each account keeps its own encrypted token (and, for
 Vercel, its own team scope), and switching only changes which account
 later commands target.
+
+## Optional LLM layer
+
+Set one provider key and free text routes to the LLM first; leave all
+keys unset and nothing changes. Providers are tried in `LLM_PROVIDER`
+order (default `gemini,groq,openrouter,custom`), and a rate limit
+(429) or timeout fails over to the next provider, then to
+deterministic phrase matching. The free tiers are enough for normal
+use: Gemini as primary and Groq as fallback is the recommended setup,
+and a custom endpoint can point at any OpenAI-compatible API,
+including a local Ollama, so nothing leaves your machine. Per-user
+daily budgets (`LLM_DAILY_REQUESTS`, default 100, and
+`LLM_DAILY_TOKENS`, default 200000, per UTC day) cap cost and abuse.
+Commands: `/ask` sends a request to the LLM, `/llm` shows status and
+usage (never keys), and `/forget` clears the short conversation
+context.
+
+The model never runs anything itself. It proposes a plan using only
+actions from Tandem's registry, limited to your connected accounts
+and enabled providers, and code validates every step. A read-only
+single step may run directly; anything mutating, destructive, or
+multi-step shows the plan with account labels and needs your
+confirmation, and execution reuses the existing handlers and their
+confirmations. Provider tokens and secrets are never sent to the
+model, but your message text, the short conversation context, account
+labels, and resource names in the request are: the provider sees that
+text. Setup steps and free-tier details are in
+[SETUP.md](./SETUP.md); the full safety and privacy model is in
+[SECURITY.md](./SECURITY.md).
 
 ## Quick start (local bot)
 
@@ -112,10 +149,12 @@ workflows, monitoring, multi-account switching). Provider billing,
 org administration and most provider settings are not in it.
 Cloudflare and Render sit behind their enable flags until they have
 had the same live testing as GitHub and Vercel. Monitoring covers
-GitHub events only. There is no LLM and no generated planning: plain
-English is deterministic phrase matching, the registry is
-LLM-readiness (one declarative source of truth), and an unrecognized
-phrase gets a suggestion or nothing, never a guess.
+GitHub events only. The optional LLM layer plans only within that
+registry (one declarative source of truth): it cannot invent actions,
+accounts, or providers, and ambiguous requests should get a
+clarification question rather than a guess. With no key set, plain
+English is deterministic phrase matching, and an unrecognized phrase
+gets a suggestion or nothing.
 
 ## Tech stack
 

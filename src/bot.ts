@@ -65,6 +65,8 @@ import {
   cmdNotifications,
 } from "./commands/monitoring.js";
 import { register as registerWorkflows, cmdRun, cmdWorkflows } from "./commands/workflows.js";
+import { registerLlm, handleLlmMessage } from "./commands/llm.js";
+import { llmConfigured } from "./llm.js";
 
 export function botCommands() {
   const base = [
@@ -88,6 +90,9 @@ export function botCommands() {
     { command: "profile", description: "Your profile" },
     { command: "settings", description: "Settings" },
     { command: "cancel", description: "Cancel the current flow" },
+    { command: "ask", description: "Ask Tandem in plain words (LLM)" },
+    { command: "llm", description: "LLM providers, usage and budget" },
+    { command: "forget", description: "Clear LLM conversation context" },
   ];
   // Held-back providers get no menu entries until they are enabled.
   if (providerEnabled("cloudflare")) {
@@ -482,6 +487,10 @@ ${cf ? `
 /workflows · /run ship_it name · /diagnose · /activity
 /watch owner/name · /alerts · /notifications · /digest · /tasks
 
+<b>Ask in plain words</b>
+/ask &lt;anything&gt; — LLM plans it, you confirm anything that changes things
+/llm — providers, today's usage and budget · /forget — clear conversation context
+
 <b>Account</b>
 /start · /profile · /status · /settings · /cancel
 
@@ -864,6 +873,7 @@ export function createBot() {
   registerRender(bot);
   registerMonitoring(bot);
   registerWorkflows(bot);
+  registerLlm(bot);
 
   // ── Inline button callbacks ───────────────────────────────────────
   const editScreen = async (ctx: Context, text: string, keyboard: { reply_markup: unknown }) => {
@@ -1367,6 +1377,14 @@ export function createBot() {
           "Use /connect and I'll store it encrypted. If the message is still visible, delete it and rotate the secret.",
         { parse_mode: "HTML" }
       );
+    }
+
+    // LLM layer: plain words become a validated plan. Any failure
+    // (no key, budget spent, providers down) falls through to the
+    // deterministic phrases below, so the bot never goes dumb.
+    if (llmConfigured()) {
+      const handled = await handleLlmMessage(ctx, text).catch(() => false);
+      if (handled) return;
     }
 
     // Phase 7 — deterministic natural language.
