@@ -106,6 +106,13 @@ const cases = [
 
   // ── Phase 2 connect flow ──
   ["/connect github (start flow)", cmd(7, alice, "/connect github")],
+  ["tap paste-token", {
+    update_id: Date.now() + 70,
+    callback_query: {
+      id: "cb1", from: alice, chat_instance: "x", data: "paste:github",
+      message: { message_id: 70, date: Math.floor(Date.now() / 1000), chat: { id: alice.id, type: "private" }, from: alice, text: "connect" },
+    },
+  }],
   ["bad token → retry", txt(8, alice, "ghp_badtoken1234567890")],
   ["good token → connected", txt(9, alice, "ghp_goodtoken1234567890")],
   ["/connections (lists github)", cmd(10, alice, "/connections")],
@@ -399,7 +406,7 @@ const cbExch = captured.filter((c) => c.url.includes("login/oauth/access_token")
 assert2(
   "token exchange is form-encoded (RFC 6749)",
   typeof cbExch?.body === "string" && cbExch.body.includes("client_id="),
-  JSON.stringify(cbExch?.body)
+  cbExch?.body ? "[redacted form body]" : "missing"
 );
 
 console.log(`\n${failures === 0 ? "✅ ALL CASES + MODULE CHECKS PASS" : `❌ ${failures} FAILURES`}`);

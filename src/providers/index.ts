@@ -31,7 +31,7 @@ export const PROVIDER_LIST: ProviderDef[] = [
     icon: "🐙",
     connectKind: "oauth",
     tokenHelp:
-      "Create a Personal Access Token at github.com → Settings → Developer settings → Personal access tokens (classic). Give it repo + workflow + read:org scopes.",
+      "Create a Personal Access Token at github.com → Settings → Developer settings → Personal access tokens (classic). Give it repo + workflow + read:org scopes (add delete_repo only if you want Tandem to delete repos).",
     scopesHint: "repo, workflow, read:org (or install the Tandem GitHub App)",
   },
   {
@@ -79,14 +79,14 @@ export interface ValidationResult {
  * `token` may be a plain PAT/key; for GitHub it can also be the JSON blob
  * an app_install connection stores (handled inside github.ts).
  */
-export async function validateToken(provider: string, token: string): Promise<ValidationResult> {
+export async function validateToken(provider: string, token: string, opts: { allowAppInstall?: boolean } = {}): Promise<ValidationResult> {
   const clean = token.trim();
   if (clean.length < 8) return { ok: false, error: "That token looks too short — check you copied the whole thing." };
   try {
     switch (provider) {
       case "github":
       case "github_app":
-        return await validateGithub(clean);
+        return await validateGithub(clean, opts);
       case "vercel":
         return await validateVercel(clean);
       case "cloudflare":

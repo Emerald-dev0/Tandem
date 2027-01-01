@@ -7,9 +7,13 @@ function asBaseUrl(url: string): string {
 
 export const config = {
   botToken: process.env.BOT_TOKEN ?? "",
-  botMode: (process.env.BOT_MODE ?? "polling") as "polling" | "webhook",
+  botMode: (process.env.BOT_MODE === "webhook" ? "webhook" : "polling") as "polling" | "webhook",
+  isProduction: process.env.NODE_ENV === "production" || process.env.VERCEL === "1",
+  allowPublic: process.env.ALLOW_PUBLIC === "true",
+  ownerId: Number(process.env.OWNER_TELEGRAM_ID ?? 0) || 0,
   webhookUrl: process.env.WEBHOOK_URL ?? "",
-  webhookSecret: process.env.WEBHOOK_SECRET ?? "",
+  webhookSecret: process.env.TELEGRAM_WEBHOOK_SECRET || process.env.WEBHOOK_SECRET || "",
+  setupSecret: process.env.SETUP_SECRET || process.env.CRON_SECRET || "",
   port: Number(process.env.PORT ?? 3000),
   ownerUsername: (process.env.OWNER_TELEGRAM_USERNAME ?? "").replace("@", ""),
   /** Optional beta allowlist: comma-separated Telegram user IDs. Empty = everyone allowed. */
@@ -101,4 +105,27 @@ export function requireBotToken() {
     );
     process.exit(1);
   }
+}
+
+/** Cloudflare/Render are built but held back for launch unless explicitly enabled. */
+export function providerEnabled(provider: string): boolean {
+  if (provider === "cloudflare") return process.env.ENABLE_CLOUDFLARE === "true";
+  if (provider === "render") return process.env.ENABLE_RENDER === "true";
+  return true;
+}
+
+/** Fail closed in production: returns list of missing/invalid required config. */
+export function productionConfigProblems(): string[] {
+  if (!config.isProduction) return [];
+  const problems: string[] = [];
+  if (!config.botToken) problems.push("BOT_TOKEN");
+  if (!config.webhookSecret || config.webhookSecret.length < 16) problems.push("TELEGRAM_WEBHOOK_SECRET (min 16 chars)");
+  if (!/^[0-9a-fA-F]{64}$/.test(process.env.ENCRYPTION_KEY ?? "")) problems.push("ENCRYPTION_KEY (64 hex chars)");
+  if (!config.databaseUrl && !(config.redisUrl && config.redisToken) && process.env.ALLOW_MEMORY_STORAGE !== "true")
+    problems.push("DATABASE_URL (or Upstash Redis)");
+  if (!config.publicBaseUrl.startsWith("https://")) problems.push("WEBHOOK_URL (must be https)");
+  if (!config.allowPublic && !config.ownerId && !config.ownerUsername && config.allowedUserIds.length === 0)
+    problems.push("OWNER_TELEGRAM_ID / TELEGRAM_ALLOWED_USER_IDS / ALLOW_PUBLIC=true");
+  if (process.env.BOT_MODE && !["polling", "webhook"].includes(process.env.BOT_MODE)) problems.push("BOT_MODE (polling|webhook)");
+  return problems;
 }

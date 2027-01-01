@@ -13,6 +13,9 @@ import {
   type TaskStep,
 } from "./store.js";
 import { checkLimit } from "./ratelimit.js";
+import { providerEnabled } from "./config.js";
+import { randomHex } from "./vault.js";
+import { escapeHtml } from "./commands/shared.js";
 import * as gh from "./providers/github.js";
 import * as vc from "./providers/vercel.js";
 import * as cf from "./providers/cloudflare.js";
@@ -43,15 +46,13 @@ export interface Workflow {
   steps: WorkflowStep[];
 }
 
-function ghConn(ctx: WorkflowCtx): gh.GithubConn | null {
-  return null; // replaced at runtime by step closures via ctx.conn
-}
-
 async function requireConn(ctx: WorkflowCtx, provider: string) {
   const c = await ctx.conn(provider);
   if (!c) throw new Error(`${provider} is not connected — run /connect ${provider} first`);
   return c;
 }
+
+const createdRepoByUser = new Map<number, string>();
 
 export const WORKFLOWS: Workflow[] = [
   {
@@ -118,6 +119,7 @@ export const WORKFLOWS: Workflow[] = [
             autoInit: true,
             description: "Created by Tandem 🤖",
           });
+          createdRepoByUser.set(ctx.userId, repo.fullName);
           return `repo ${repo.fullName} (${repo.private ? "private" : "public"})`;
         },
       },
@@ -127,8 +129,9 @@ export const WORKFLOWS: Workflow[] = [
         run: async (ctx) => {
           const [name] = ctx.args;
           const c = await requireConn(ctx, "vercel");
-          const p = await vc.createProject(c.token, name, name);
-          return `project ${p.name} linked to ${name}`;
+          const repoFull = createdRepoByUser.get(ctx.userId) ?? name;
+          const p = await vc.createProject(c.token, name, repoFull);
+          return `project ${p.name} linked to ${repoFull}`;
         },
       },
       {
@@ -158,6 +161,7 @@ export const WORKFLOWS: Workflow[] = [
           if (!name) throw new Error("usage: /run site-launch <name> <domain>");
           const c = await requireConn(ctx, "github");
           const repo = await gh.createRepo(c as gh.GithubConn, name, { isPrivate: true, autoInit: true });
+          createdRepoByUser.set(ctx.userId, repo.fullName);
           return `repo ${repo.fullName}`;
         },
       },
@@ -167,7 +171,7 @@ export const WORKFLOWS: Workflow[] = [
         run: async (ctx) => {
           const [name] = ctx.args;
           const c = await requireConn(ctx, "vercel");
-          await vc.createProject(c.token, name, name);
+          await vc.createProject(c.token, name, createdRepoByUser.get(ctx.userId) ?? name);
           const d = await vc.deploy(c.token, name);
           return `deploying → https://${d.url}`;
         },
@@ -249,7 +253,7 @@ export function findWorkflow(idOrName: string): Workflow | undefined {
 }
 
 function shortId(): string {
-  return Math.random().toString(36).slice(2, 10);
+  return randomHex(8);
 }
 
 /**
@@ -277,6 +281,29 @@ export async function runWorkflow(
   await saveTask(ctx.userId, task);
   await onProgress?.(task);
 
+  // Preflight mutating workflows: if any required provider is missing or
+  // held back, do not create half the resources and call it complete.
+  const mutating = wf.id === "ship-it" || wf.id === "site-launch";
+  if (mutating) {
+    const needed = [...new Set(wf.steps.flatMap((st) => st.needs ?? []))];
+    const missing: string[] = [];
+    for (const provider of needed) {
+      if (!providerEnabled(provider) || !(await ctx.conn(provider))) missing.push(provider);
+    }
+    if (missing.length) {
+      for (const record of task.steps) {
+        record.status = "skipped";
+        record.detail = `needs ${missing.join(", ")} — connect/enable first, nothing was created`;
+      }
+      task.status = "partial";
+      task.updatedAt = new Date().toISOString();
+      await saveTask(ctx.userId, task);
+      await onProgress?.(task);
+      return task;
+    }
+  }
+
+  let skippedAny = false;
   for (let i = 0; i < wf.steps.length; i++) {
     const step = wf.steps[i];
     const record: TaskStep = task.steps[i];
@@ -287,6 +314,7 @@ export async function runWorkflow(
       if (!(await ctx.conn(p))) missing.push(p);
     }
     if (missing.length) {
+      skippedAny = true;
       record.status = "skipped";
       record.detail = `needs ${missing.join(", ")} — /connect ${missing[0]} first`;
       task.updatedAt = new Date().toISOString();
@@ -315,7 +343,7 @@ export async function runWorkflow(
     await onProgress?.(task);
   }
 
-  task.status = "done";
+  task.status = skippedAny ? "partial" : "done";
   task.updatedAt = new Date().toISOString();
   await saveTask(ctx.userId, task);
   await onProgress?.(task);
@@ -324,10 +352,17 @@ export async function runWorkflow(
 
 export function renderTask(task: Task): string {
   const icon = { pending: "⚪", running: "🔄", done: "✅", failed: "❌", skipped: "⏭" } as const;
-  const head = task.status === "done" ? "✅ Workflow complete" : task.status === "failed" ? "❌ Workflow failed" : "🔄 Running workflow";
-  const lines = [`${head} — <b>${task.workflow}</b>`, ""];
+  const head =
+    task.status === "done"
+      ? "✅ Workflow complete"
+      : task.status === "partial"
+        ? "⚠️ Workflow partially complete (some steps skipped)"
+        : task.status === "failed"
+          ? "❌ Workflow failed"
+          : "🔄 Running workflow";
+  const lines = [`${head} — <b>${escapeHtml(task.workflow)}</b>`, ""];
   for (const s of task.steps) {
-    lines.push(`${icon[s.status]} ${s.label}${s.detail ? ` — ${s.detail}` : ""}`);
+    lines.push(`${icon[s.status]} ${escapeHtml(s.label)}${s.detail ? ` — ${escapeHtml(s.detail)}` : ""}`);
   }
   return lines.join("\n");
 }

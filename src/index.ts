@@ -1,13 +1,17 @@
 import { createServer } from "node:http";
 import { createBot, registerCommands } from "./bot.js";
-import { config, requireBotToken } from "./config.js";
+import { config, requireBotToken, productionConfigProblems } from "./config.js";
 
 requireBotToken();
+const problems = productionConfigProblems();
+if (problems.length) {
+  console.error(`❌ Missing production config: ${problems.join(", ")}. See SETUP.md / .env.example.`);
+  process.exit(1);
+}
 
 const bot = createBot();
 
 async function main() {
-  // Register the command menu with Telegram so users see /help etc.
   await registerCommands(bot);
 
   if (config.botMode === "webhook") {
@@ -15,20 +19,23 @@ async function main() {
       console.error("❌ BOT_MODE=webhook but WEBHOOK_URL is not set. See SETUP.md.");
       process.exit(1);
     }
+    if (!config.webhookSecret) {
+      console.error("❌ BOT_MODE=webhook but TELEGRAM_WEBHOOK_SECRET is not set. Refusing to accept unverified updates.");
+      process.exit(1);
+    }
     const webhookPath = "/telegraf";
-    await bot.telegram.setWebhook(`${config.webhookUrl}${webhookPath}`, {
-      secret_token: config.webhookSecret || undefined,
-    });
+    // secret_token must go to createWebhook: Telegraf verifies the header
+    // only for a secret passed here, and it registers the webhook itself.
     const webhookCallback = await bot.createWebhook({
       domain: config.webhookUrl,
       path: webhookPath,
+      secret_token: config.webhookSecret,
     });
     const server = createServer((req, res) => {
       void webhookCallback(req, res);
     });
     server.listen(config.port, () => {
       console.log(`🤖 Tandem is live (webhook) on port ${config.port}`);
-      console.log(`   Webhook: ${config.webhookUrl}${webhookPath}`);
     });
   } else {
     await bot.telegram.deleteWebhook();
@@ -42,6 +49,6 @@ async function main() {
 }
 
 main().catch((err) => {
-  console.error("Failed to start Tandem:", err);
+  console.error("Failed to start Tandem:", (err as Error)?.name ?? "error");
   process.exit(1);
 });

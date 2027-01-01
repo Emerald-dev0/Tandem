@@ -25,9 +25,19 @@ interface FetchOpts {
   raw?: boolean;
 }
 
+const ALLOWED_HOSTS = new Set([
+  "api.github.com", "github.com", "api.vercel.com", "vercel.com",
+  "api.cloudflare.com", "dash.cloudflare.com", "api.render.com",
+]);
+
 export async function pfetch(url: string, token: string | null, opts: FetchOpts = {}): Promise<any> {
   const { method = "GET", body, form, headers = {}, timeoutMs = 20000, raw = false } = opts;
+  // Tokens only ever go to known provider hosts over HTTPS.
+  const parsedUrl = new URL(url);
+  if (parsedUrl.protocol !== "https:" || !ALLOWED_HOSTS.has(parsedUrl.hostname))
+    throw new ProviderError(`Refusing provider request to ${parsedUrl.hostname}.`);
   let res: Response;
+  for (let attempt = 0; ; attempt++) {
   try {
     res = await fetch(url, {
       method,
@@ -50,10 +60,19 @@ export async function pfetch(url: string, token: string | null, opts: FetchOpts 
   } catch (err) {
     throw new ProviderError(`Network error talking to the provider: ${(err as Error).message}`);
   }
+  // One bounded retry for idempotent reads on transient statuses.
+  if (method === "GET" && attempt === 0 && [429, 502, 503].includes(res.status)) {
+    const retryAfter = Math.min(2000, Math.max(250, (Number(res.headers.get("retry-after")) || 1) * 1000));
+    await res.text().catch(() => "");
+    await new Promise((r) => setTimeout(r, retryAfter));
+    continue;
+  }
+  break;
+  }
 
   if (raw) return res;
 
-  const text = await res.text();
+  const text = (await res.text()).slice(0, 1_000_000);
   let data: any = {};
   try {
     data = text ? JSON.parse(text) : {};
@@ -66,8 +85,9 @@ export async function pfetch(url: string, token: string | null, opts: FetchOpts 
 }
 
 export function mapError(status: number, data: any, url: string): ProviderError {
-  const apiMsg =
-    data?.message || data?.error?.message || data?.errors?.[0]?.message || data?.error || "";
+  const apiMsg = String(
+    data?.message || data?.error?.message || data?.errors?.[0]?.message || data?.error || ""
+  ).slice(0, 300);
   const provider = new URL(url).hostname;
   switch (status) {
     case 400:
@@ -102,6 +122,15 @@ export function mapError(status: number, data: any, url: string): ProviderError 
 
 /** owner/name parsing for GitHub-style refs. */
 export function parseRepo(full: string): { owner: string; repo: string } | null {
-  const m = full.trim().match(/^([\w.-]+)\/([\w.-]+)$/);
-  return m ? { owner: m[1], repo: m[2] } : null;
+  const m = String(full ?? "").trim().match(/^([A-Za-z0-9](?:[A-Za-z0-9-]{0,38}))\/([A-Za-z0-9._-]{1,100})$/);
+  if (!m) return null;
+  // "." / ".." segments would normalise into a different API endpoint.
+  if (m[2] === "." || m[2] === ".." || m[2].includes("..")) return null;
+  return { owner: m[1], repo: m[2] };
+}
+
+/** Validate a positive integer id from user input (PR/issue/run numbers). */
+export function positiveId(value: unknown): number | null {
+  const n = Number(value);
+  return Number.isInteger(n) && n > 0 ? n : null;
 }

@@ -51,7 +51,7 @@ export async function listZones(token: string): Promise<ZoneSummary[]> {
 
 export async function getZone(token: string, nameOrId: string): Promise<ZoneSummary> {
   const isId = /^[0-9a-f]{32}$/.test(nameOrId);
-  const z = await cf(token, isId ? `${API}/zones/${nameOrId}` : `${API}/zones?name=${encodeURIComponent(nameOrId)}`);
+  const z = await cf(token, isId ? `${API}/zones/${encodeURIComponent(nameOrId)}` : `${API}/zones?name=${encodeURIComponent(nameOrId)}`);
   const zone = Array.isArray(z) ? z[0] : z;
   if (!zone) throw new ProviderError(`Zone "${nameOrId}" not found on this account.`);
   return { id: zone.id, name: zone.name, status: zone.status, paused: zone.paused };
@@ -68,8 +68,16 @@ export interface DnsRecord {
 
 export async function listDns(token: string, zone: string): Promise<DnsRecord[]> {
   const z = await getZone(token, zone);
-  const records = await cf(token, `${API}/zones/${z.id}/dns_records?per_page=25`);
-  return (records as any[]).map((r) => ({
+  const records: any[] = [];
+  for (let page = 1; page <= 20; page++) {
+    const data = await pfetch(`${API}/zones/${encodeURIComponent(z.id)}/dns_records?per_page=100&page=${page}`, token);
+    if (data?.success === false) throw new ProviderError("Cloudflare DNS list failed.");
+    const batch = data?.result ?? [];
+    records.push(...batch);
+    const totalPages = data?.result_info?.total_pages ?? 1;
+    if (page >= totalPages || batch.length === 0) break;
+  }
+  return records.map((r) => ({
     id: r.id,
     type: r.type,
     name: r.name,
@@ -88,7 +96,8 @@ export async function addDns(
   proxied = false
 ): Promise<DnsRecord> {
   const z = await getZone(token, zone);
-  const r = await cf(token, `${API}/zones/${z.id}/dns_records`, {
+  if (!["A","AAAA","CNAME","TXT","MX","NS","SRV","CAA"].includes(type.toUpperCase())) throw new ProviderError(`Unsupported DNS record type "${type}".`);
+  const r = await cf(token, `${API}/zones/${encodeURIComponent(z.id)}/dns_records`, {
     method: "POST",
     body: { type: type.toUpperCase(), name, content, ttl: 1, proxied },
   });
@@ -102,7 +111,7 @@ export async function updateDns(
   patch: { type?: string; name?: string; content?: string; proxied?: boolean }
 ): Promise<DnsRecord> {
   const z = await getZone(token, zone);
-  const r = await cf(token, `${API}/zones/${z.id}/dns_records/${recordId}`, {
+  const r = await cf(token, `${API}/zones/${encodeURIComponent(z.id)}/dns_records/${encodeURIComponent(recordId)}`, {
     method: "PATCH",
     body: {
       type: patch.type?.toUpperCase(),
@@ -117,12 +126,12 @@ export async function updateDns(
 
 export async function deleteDns(token: string, zone: string, recordId: string): Promise<void> {
   const z = await getZone(token, zone);
-  await cf(token, `${API}/zones/${z.id}/dns_records/${recordId}`, { method: "DELETE" });
+  await cf(token, `${API}/zones/${encodeURIComponent(z.id)}/dns_records/${encodeURIComponent(recordId)}`, { method: "DELETE" });
 }
 
 export async function purgeCache(token: string, zone: string): Promise<void> {
   const z = await getZone(token, zone);
-  await cf(token, `${API}/zones/${z.id}/purge_cache`, {
+  await cf(token, `${API}/zones/${encodeURIComponent(z.id)}/purge_cache`, {
     method: "POST",
     body: { purge_everything: true },
   });
@@ -130,7 +139,7 @@ export async function purgeCache(token: string, zone: string): Promise<void> {
 
 export async function zoneSettings(token: string, zone: string) {
   const z = await getZone(token, zone);
-  const settings = await cf(token, `${API}/zones/${z.id}/settings`);
+  const settings = await cf(token, `${API}/zones/${encodeURIComponent(z.id)}/settings`);
   const pick = ["ssl", "always_use_https", "min_tls_version", "brotli", "http2", "http3", "automatic_https_rewrites"];
   return (settings as any[])
     .filter((s) => pick.includes(s.id))

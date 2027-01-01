@@ -13,7 +13,7 @@
  *  3. PAT paste    — fallback (handled by the bot's token intake)
  */
 
-import { config, oauthEnabled } from "./config.js";
+import { config, oauthEnabled, providerEnabled } from "./config.js";
 import { pfetch } from "./providers/http.js";
 
 export type OAuthProvider = "github" | "github_app" | "vercel" | "cloudflare";
@@ -31,7 +31,7 @@ export function buildAuthorizeUrl(provider: OAuthProvider, state: string): strin
         `https://github.com/login/oauth/authorize` +
         `?client_id=${encodeURIComponent(config.oauth.github.clientId)}` +
         `&redirect_uri=${cb}` +
-        `&scope=${encodeURIComponent("repo workflow read:org user")}` +
+        `&scope=${encodeURIComponent("repo workflow read:org read:user")}` +
         `&state=${encodeURIComponent(state)}`
       );
     case "github_app":
@@ -61,6 +61,7 @@ export function buildAuthorizeUrl(provider: OAuthProvider, state: string): strin
 export interface ExchangedToken {
   token: string;
   authType: "oauth" | "app_install";
+  identity?: string;
 }
 
 /**
@@ -87,28 +88,36 @@ export async function exchangeCode(
     }
     case "github_app": {
       const installationId = Number(params.installationId);
-      if (!Number.isFinite(installationId)) throw new Error("GitHub did not send an installation id.");
-      // Optional user token if the app requests user authorization during install.
-      let userToken: string | undefined;
-      if (params.code) {
-        try {
-          const data = await pfetch("https://github.com/login/oauth/access_token", null, {
-            method: "POST",
-            form: {
-              client_id: config.oauth.githubApp.clientId || config.oauth.github.clientId,
-              client_secret: config.oauth.githubApp.clientSecret || config.oauth.github.clientSecret,
-              code: params.code ?? "",
-            },
-            headers: { Accept: "application/json" },
-          });
-          userToken = data.access_token ?? undefined;
-        } catch {
-          /* user token is optional for installation-based access */
-        }
-      }
+      if (!Number.isInteger(installationId) || installationId <= 0)
+        throw new Error("GitHub did not send a valid installation id.");
+      // Ownership proof is mandatory: exchange the user authorization code,
+      // then bind only an installation that belongs to that GitHub user.
+      // Without this, anyone could bind someone else's installation id.
+      if (!params.code)
+        throw new Error("GitHub App connect needs user authorization. Enable 'Request user authorization during installation' on the GitHub App, then reconnect.");
+      const data = await pfetch("https://github.com/login/oauth/access_token", null, {
+        method: "POST",
+        form: {
+          client_id: config.oauth.githubApp.clientId || config.oauth.github.clientId,
+          client_secret: config.oauth.githubApp.clientSecret || config.oauth.github.clientSecret,
+          code: params.code,
+        },
+        headers: { Accept: "application/json" },
+      });
+      if (!data.access_token) throw new Error("GitHub user authorization failed. Reconnect and try again.");
+      const userToken: string = data.access_token;
+      const installs = await pfetch("https://api.github.com/user/installations?per_page=100", userToken, {
+        headers: { Accept: "application/vnd.github+json" },
+      });
+      const mine = (installs.installations ?? []).some((i: any) => Number(i.id) === installationId);
+      if (!mine) throw new Error("That GitHub App installation does not belong to your GitHub account.");
+      const me = await pfetch("https://api.github.com/user", userToken, {
+        headers: { Accept: "application/vnd.github+json" },
+      });
       return {
-        token: JSON.stringify({ installationId, ...(userToken ? { userToken } : {}) }),
+        token: JSON.stringify({ installationId, userToken }),
         authType: "app_install",
+        identity: me?.login ? `@${me.login}` : undefined,
       };
     }
     case "vercel": {
@@ -152,7 +161,7 @@ export function connectOptions(): { provider: OAuthProvider; label: string; kind
     out.push({ provider: "github", label: "🐙 Log in with GitHub", kind: "login" });
   if (oauthEnabled("vercel"))
     out.push({ provider: "vercel", label: "▲ Log in with Vercel", kind: "login" });
-  if (oauthEnabled("cloudflare"))
+  if (oauthEnabled("cloudflare") && providerEnabled("cloudflare"))
     out.push({ provider: "cloudflare", label: "☁️ Log in with Cloudflare", kind: "login" });
   return out;
 }

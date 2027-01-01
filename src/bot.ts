@@ -8,7 +8,7 @@
  */
 
 import { Telegraf, Context, Markup } from "telegraf";
-import { config, oauthEnabled } from "./config.js";
+import { config, oauthEnabled, providerEnabled } from "./config.js";
 import {
   getOrCreateUser,
   userCount,
@@ -42,7 +42,7 @@ import { storageMode } from "./storage.js";
 import { connectOptions, storageProvider, type OAuthProvider } from "./oauth.js";
 import { parse as nlpParse } from "./nlp.js";
 import { checkLimit, LIMITS } from "./ratelimit.js";
-import { escapeHtml, looksSecret, runConfirm, userFromCtx, comingSoon } from "./commands/shared.js";
+import { escapeHtml, looksSecret, runConfirm, userFromCtx, comingSoon, askConfirm, withProvider } from "./commands/shared.js";
 
 // Command modules (Phases 3–9)
 import { register as registerGithub, cmdRepos, cmdCreateRepo, cmdSearch, cmdStar, cmdUnstar, cmdFork, cmdCommits, cmdCommitInfo, cmdPr, cmdIssue, cmdRepoEdit, cmdRepoDelete } from "./commands/github.js";
@@ -100,7 +100,7 @@ const MENU_LABELS = new Set(["🚀 Create", "🐙 GitHub", "☁️ Deployments",
 
 async function startConnect(ctx: Context, providerRaw: string) {
   const provider = storageProvider(providerRaw as OAuthProvider);
-  if (provider === "cloudflare" || provider === "render") {
+  if (!providerEnabled(provider)) {
     return comingSoon(ctx, provider === "cloudflare" ? "Cloudflare" : "Render");
   }
   const def = providerDef(provider);
@@ -138,10 +138,9 @@ async function startConnect(ctx: Context, providerRaw: string) {
     buttons.push([Markup.button.url(opt.label, url)]);
   }
 
-  // Fallback: paste a token/key directly.
-  const nonce2 = randomHex(16);
-  await setPending(user.telegramUserId, { kind: `token:${provider}`, startedAt: new Date().toISOString() });
-  buttons.push([Markup.button.callback("🔑 I'll paste a token instead", "flow:noop")]);
+  // Fallback: paste a token/key directly. Pending state is set ONLY when
+  // the user taps paste, so ordinary messages are never eaten as tokens.
+  buttons.push([Markup.button.callback("🔑 I'll paste a token instead", `paste:${provider}`)]);
   buttons.push([Markup.button.callback("🚫 Cancel", "flow:cancel")]);
 
   const how =
@@ -164,13 +163,13 @@ const helpText = `
 <b>Tandem — Help</b>
 
 <b>Connect</b>
-/connect — Log in with GitHub, Vercel, Cloudflare (or paste a token)
-/connections · /disconnect · /permissions
+/connect — Log in with GitHub or Vercel (or paste a token)
+/connections · /disconnect · /reconnect · /permissions · /integration
 
 <b>GitHub</b>
 /repos · /create_repo · /repo · /repo-edit · /repo-delete · /file · /commit
 /branch · /branches · /commits · /commit-info · /search · /star · /unstar · /fork
-/pr · /prs · /issue · /issues · /release · /releases · /workflow · /runs
+/pr · /prs · /issue · /issues · /release · /releases · /workflow · /runs · /collaborators
 
 <b>Vercel</b>
 /projects · /create-project · /project · /project-delete · /deploy · /redeploy
@@ -185,7 +184,7 @@ const helpText = `
 /alerts · /digest · /history · /tasks · /notifications
 
 <b>Account</b>
-/start · /help · /profile · /status · /settings · /workspace · /cancel
+/start · /help · /commands · /profile · /status · /settings · /workspace · /cancel · /login · /logout
 
 💬 Or just <b>talk to me</b> — "create a private repo called calder-api",
 "deploy my-app to vercel", "search for auth bug", "star owner/repo",
@@ -199,28 +198,36 @@ const helpText = `
 export function createBot() {
   const bot = new Telegraf(config.botToken);
 
-  // Phase 10: access control + rate limit for every update.
+  // Access control + rate limit for every update. Private chats only:
+  // tokens, confirmations and provider data must never land in a group.
   bot.use(async (ctx, next) => {
-    if (config.ownerUsername) {
-      const uname = (ctx.from?.username ?? "").toLowerCase();
-      if (uname && uname !== config.ownerUsername.toLowerCase()) {
+    const chatType = ctx.chat?.type;
+    if (chatType && chatType !== "private") {
+      if (ctx.callbackQuery) await ctx.answerCbQuery("Tandem works in private chat only.").catch(() => {});
+      return; // silently drop group/channel updates
+    }
+    if (!ctx.from) return;
+    const isOwner =
+      (config.ownerId > 0 && ctx.from.id === config.ownerId) ||
+      (config.ownerUsername !== "" &&
+        (ctx.from.username ?? "").toLowerCase() === config.ownerUsername.toLowerCase());
+    const restricted = Boolean(config.ownerId || config.ownerUsername || config.allowedUserIds.length);
+    if (restricted) {
+      const allowed = isOwner || config.allowedUserIds.includes(ctx.from.id);
+      if (!allowed) {
+        // One quiet refusal; rate limiter below never sees strangers.
         return ctx.reply("🔒 This Tandem instance is private. Ask the owner for access.");
       }
-      if (!uname) return ctx.reply("🔒 This Tandem instance needs a Telegram username to identify you.");
-    } else if (config.allowedUserIds.length > 0) {
-      // Beta mode: only listed users, everyone else gets a friendly note.
-      if (!ctx.from || !config.allowedUserIds.includes(ctx.from.id)) {
-        return ctx.reply(
-          "👋 Tandem is in private beta right now — ask the owner to add your Telegram ID to the allowlist."
-        );
-      }
+    } else if (config.isProduction && !config.allowPublic) {
+      return ctx.reply(
+        "🔒 This Tandem instance is not configured for public use yet. The owner must set OWNER_TELEGRAM_ID, TELEGRAM_ALLOWED_USER_IDS, or ALLOW_PUBLIC=true."
+      );
     }
-    if (ctx.from) {
-      const limit = checkLimit(ctx.from.id, "messages", LIMITS.messages);
-      if (!limit.ok) {
-        return ctx.reply(`⏳ Slow down a little — try again in ${limit.retryAfterSec}s.`);
-      }
+    const limit = checkLimit(ctx.from.id, "messages", LIMITS.messages);
+    if (!limit.ok) {
+      return ctx.reply(`⏳ Slow down a little — try again in ${limit.retryAfterSec}s.`);
     }
+    if (ctx.callbackQuery) await ctx.answerCbQuery().catch(() => {});
     return next();
   });
 
@@ -235,9 +242,10 @@ export function createBot() {
     if (payload.startsWith("connected_")) {
       const provider = payload.slice("connected_".length);
       const def = providerDef(provider);
+      if (!def) return ctx.reply("✅ Connected! Send /connections to see your services.");
       await logActivity(user?.telegramUserId ?? ctx.from!.id, provider, "connected", "via login flow");
       return ctx.reply(
-        `${def?.icon ?? "✅"} <b>${def?.displayName ?? provider} connected!</b>\n\n` +
+        `${def.icon} <b>${def.displayName} connected!</b>\n\n` +
           `Your credential is encrypted in the vault. See everything with /connections.`,
         { parse_mode: "HTML", reply_markup: connectDoneKeyboard(provider).reply_markup }
       );
@@ -292,10 +300,13 @@ export function createBot() {
           ? "🟡 Redis (persistent)"
           : "🟡 in-memory (connect Neon Postgres in Vercel → Storage)";
     const vault = vaultReady() ? "🟢 ready" : "🟡 no ENCRYPTION_KEY yet";
+    const isOwner =
+      (config.ownerId > 0 && ctx.from?.id === config.ownerId) ||
+      (config.ownerUsername !== "" &&
+        (ctx.from?.username ?? "").toLowerCase() === config.ownerUsername.toLowerCase());
+    const instanceLines = isOwner ? `Users: ${await userCount()}\nStorage: ${storage}\nVault: ${vault}\n` : "";
     return ctx.reply(
-      `<b>📊 Tandem status</b> v0.4.1\n\n` +
-        `Bot: 🟢 online\nUsers: ${await userCount()}\nStorage: ${storage}\nVault: ${vault}\n\n${lines.join("\n")}\n\n` +
-        `/diagnose for a full health check.`,
+      `<b>📊 Tandem status</b> v0.4.1\n\nBot: 🟢 online\n${instanceLines}\n${lines.join("\n")}\n\n/diagnose for a full health check.`,
       { parse_mode: "HTML" }
     );
   };
@@ -311,9 +322,13 @@ export function createBot() {
     )
   );
 
-  bot.command("logout", (ctx) =>
-    ctx.reply("👋 You've been signed out of Tandem in this chat. Send /start anytime to sign back in.")
-  );
+  bot.command("logout", async (ctx) => {
+    const user = await userFromCtx(ctx);
+    if (user) await clearPending(user.telegramUserId);
+    return ctx.reply(
+      "👋 Pending flows cleared. Your provider connections stay linked (use /disconnect to remove them). Send /start anytime."
+    );
+  });
 
   bot.command("settings", (ctx) =>
     ctx.reply("⚙️ <b>Settings</b>", { parse_mode: "HTML", reply_markup: settingsKeyboard.reply_markup })
@@ -364,7 +379,7 @@ export function createBot() {
     const options = connectOptions();
     const buttons: any[] = [];
     for (const opt of options) {
-      if (opt.provider === "cloudflare") continue; // coming soon
+      if (!providerEnabled(storageProvider(opt.provider))) continue; // held back
       const nonce = randomHex(16);
       await saveOAuthState(nonce, user.telegramUserId, opt.provider);
       buttons.push([
@@ -372,7 +387,7 @@ export function createBot() {
       ]);
     }
     for (const p of PROVIDER_LIST) {
-      if (p.name === "cloudflare" || p.name === "render") continue; // coming soon
+      if (!providerEnabled(p.name)) continue; // held back
       buttons.push([Markup.button.callback(`🔑 ${p.displayName} — paste a token`, `connect:${p.name}`)]);
     }
     buttons.push([Markup.button.callback("⏳ Cloudflare & Render — coming soon", "soon:more")]);
@@ -429,7 +444,7 @@ export function createBot() {
 
     if (!list.length) return ctx.reply("🔌 Nothing is connected — nothing to disconnect.");
     const buttons = list.map((c) => [
-      Markup.button.callback(`🗑 ${providerDef(c.provider)?.displayName ?? c.provider}`, `disconnect:${c.provider}:yes`),
+      Markup.button.callback(`🗑 ${providerDef(c.provider)?.displayName ?? c.provider}`, `disconnect:${c.provider}`),
     ]);
     buttons.push([Markup.button.callback("⬅️ Keep everything", "flow:cancel")]);
     return ctx.reply("Which service should I disconnect?", {
@@ -451,6 +466,7 @@ export function createBot() {
     const buttons: any[] = [];
     for (const opt of connectOptions()) {
       if (!user) break;
+      if (!providerEnabled(storageProvider(opt.provider))) continue;
       const nonce = randomHex(16);
       await saveOAuthState(nonce, user.telegramUserId, opt.provider);
       buttons.push([
@@ -491,6 +507,15 @@ export function createBot() {
   });
 
   bot.action("flow:genkey", async (ctx) => {
+    await ctx.answerCbQuery().catch(() => {});
+    const isOwner =
+      (config.ownerId > 0 && ctx.from?.id === config.ownerId) ||
+      (config.ownerUsername !== "" &&
+        (ctx.from?.username ?? "").toLowerCase() === config.ownerUsername.toLowerCase()) ||
+      (!config.isProduction && !config.ownerId && !config.ownerUsername);
+    if (!isOwner) {
+      return ctx.reply("🔐 Only the instance owner can generate the encryption key. Ask them to set ENCRYPTION_KEY in the deployment environment.");
+    }
     if (vaultReady()) {
       return ctx.reply("🔐 ENCRYPTION_KEY is already configured. Send your token with /connect.");
     }
@@ -508,9 +533,33 @@ export function createBot() {
   });
 
   bot.action(/^confirm:(.+)$/, async (ctx) => {
+    await ctx.answerCbQuery().catch(() => {});
     const key = ctx.match?.[1] ?? "";
-    const ran = await runConfirm(key);
-    if (!ran) return ctx.reply("That confirmation expired — run the command again.");
+    const ran = await runConfirm(key, ctx);
+    if (!ran) return ctx.reply("That confirmation expired or belongs to another user — run the command again.");
+  });
+
+  bot.action(/^paste:([a-z_]+)$/, async (ctx) => {
+    await ctx.answerCbQuery().catch(() => {});
+    const provider = (ctx.match?.[1] ?? "").toLowerCase();
+    const def = providerDef(provider);
+    const user = await userFromCtx(ctx);
+    if (!def || !user || !providerEnabled(provider)) return ctx.reply("That connect flow is not available.");
+    await setPending(user.telegramUserId, { kind: `token:${provider}`, startedAt: new Date().toISOString() });
+    return ctx.reply(
+      `🔑 Paste your <b>${def.displayName}</b> token now.\n\n${escapeHtml(def.tokenHelp)}\n\nI'll delete your token message and store it encrypted. /cancel to abort.`,
+      { parse_mode: "HTML" }
+    );
+  });
+
+  bot.action(/^disconnect:([a-z]+)$/, async (ctx) => {
+    await ctx.answerCbQuery().catch(() => {});
+    const provider = (ctx.match?.[1] ?? "").toLowerCase();
+    if (!providerDef(provider)) return ctx.reply("Unknown provider.");
+    return ctx.reply(`Really disconnect <b>${escapeHtml(provider)}</b>?`, {
+      parse_mode: "HTML",
+      reply_markup: disconnectKeyboard(provider).reply_markup,
+    });
   });
 
   bot.action(/^connect:([a-z_]+)$/, async (ctx) => {
@@ -519,9 +568,13 @@ export function createBot() {
   });
 
   bot.action(/^disconnect:([a-z]+):yes$/, async (ctx) => {
+    await ctx.answerCbQuery().catch(() => {});
     const provider = (ctx.match?.[1] ?? "").toLowerCase();
     const user = await userFromCtx(ctx);
     if (!user) return ctx.reply("I couldn't identify your Telegram account.");
+    const existing = await listConnections(user.telegramUserId);
+    if (!existing.some((c) => c.provider === provider))
+      return ctx.reply(`${providerDef(provider)?.displayName ?? provider} is not connected.`);
     await removeConnection(user.telegramUserId, provider);
     await clearPending(user.telegramUserId);
     await logActivity(user.telegramUserId, provider, "disconnected");
@@ -601,8 +654,41 @@ export function createBot() {
 
     const pending = await getPending(user.telegramUserId);
 
+    // Env value intake: value arrives as its own message, deleted at once,
+    // then confirmed before it touches Vercel production.
+    if (pending?.kind?.startsWith("envset:")) {
+      const [, project, key] = pending.kind.split(":");
+      const value = text;
+      let deleted = true;
+      try { await ctx.deleteMessage(); } catch { deleted = false; }
+      await clearPending(user.telegramUserId);
+      if (!deleted) {
+        return ctx.reply("⚠️ I couldn't delete that message, so I did not save the value. Delete it yourself, rotate the secret if anyone saw it, then run /env set again.");
+      }
+      return askConfirm(
+        ctx,
+        `envset:${project}:${key}`,
+        `Set env <code>${escapeHtml(key)}</code> on <b>${escapeHtml(project)}</b> (production)? The value stays hidden.`,
+        "✅ Yes, set it",
+        async () => {
+          await withProvider(ctx, "vercel", "env.set", async (conn) => {
+            const vc = await import("./providers/vercel.js");
+            const vars = await vc.listEnv(conn.token, project);
+            const existing = vars.find((v: { key: string; id: string }) => v.key === key);
+            if (existing) await vc.updateEnv(conn.token, project, existing.id, value);
+            else await vc.setEnv(conn.token, project, key, value);
+            return `✅ Env <code>${escapeHtml(key)}</code> ${existing ? "updated" : "set"} on ${escapeHtml(project)} (production).`;
+          });
+        }
+      );
+    }
+
     // DNS import: "TYPE name content" lines.
     if (pending?.kind?.startsWith("dnsimport:")) {
+      if (!providerEnabled("cloudflare")) {
+        await clearPending(user.telegramUserId);
+        return comingSoon(ctx, "Cloudflare");
+      }
       const zone = pending.kind.slice("dnsimport:".length);
       const lines = text
         .split("\n")
@@ -640,10 +726,21 @@ export function createBot() {
       const def = providerDef(provider);
       const token = text.trim();
 
+      if (!providerEnabled(provider)) {
+        await clearPending(user.telegramUserId);
+        return comingSoon(ctx, def?.displayName ?? provider);
+      }
+      let deleted = true;
       try {
         await ctx.deleteMessage();
       } catch {
-        /* bots can't always delete — the reminder below covers it */
+        deleted = false;
+      }
+      if (!deleted) {
+        await clearPending(user.telegramUserId);
+        return ctx.reply(
+          "⚠️ I couldn't delete your token message, so I did not save it. Delete that message yourself, rotate the token if anyone could have seen it, then run /connect again."
+        );
       }
 
       const result = await validateToken(provider, token);
@@ -676,9 +773,10 @@ export function createBot() {
 
     // Safety net: never process or echo something that looks like a secret.
     if (looksSecret(text)) {
+      try { await ctx.deleteMessage(); } catch { /* user warned below */ }
       return ctx.reply(
-        "🔐 That looks like a secret! Please <b>don't</b> paste tokens as plain messages.\n\n" +
-          "Use /connect and I'll store it encrypted — and delete that message right now.",
+        "🔐 That looks like a secret, so I tried to delete it. Please <b>don't</b> paste tokens as plain messages.\n\n" +
+          "Use /connect and I'll store it encrypted. If the message is still visible, delete it and rotate the secret.",
         { parse_mode: "HTML" }
       );
     }
@@ -719,6 +817,9 @@ export function createBot() {
       const fn = dispatch[parsed.command];
       if (fn) return void (await fn(ctx, parsed.args));
       if (parsed.command === "status") return void (await sendStatus(ctx));
+      if (parsed.command === "connect") return void (await startConnect(ctx, parsed.args[0] ?? ""));
+      if (parsed.command === "help")
+        return void (await ctx.reply(helpText, { parse_mode: "HTML" }));
       return;
     }
     if (parsed && parsed.confidence === "likely") {
@@ -730,19 +831,19 @@ export function createBot() {
 
     // Fallback — escaped, truncated, never secrets.
     return ctx.reply(
-      `💬 I heard: "<i>${escapeHtml(text.slice(0, 80))}</i>"\n\n` +
+      `💬 I didn't catch that.\n\n` +
         `I understand commands like "create a private repo called my-app", "deploy my-app to vercel", ` +
-        `"list dns for example.com". Or tap /help for everything 👇`,
+        `"list my repos". Or tap /help for everything 👇`,
       { parse_mode: "HTML", reply_markup: mainMenuKeyboard.reply_markup }
     );
   });
 
   // ── Error handling ────────────────────────────────────────────────
   bot.catch((err, ctx) => {
-    console.error("Bot error:", err);
-    const detail = String((err as Error)?.message ?? err).slice(0, 200);
+    // Name only: error objects can embed update/message content (tokens).
+    console.error("Bot error:", (err as Error)?.name ?? "error");
     ctx
-      ?.reply(`⚠️ Something went wrong on my side: ${escapeHtml(detail)}\n\nPlease try again in a moment.`)
+      ?.reply("⚠️ Something went wrong on my side. Please try again in a moment.")
       .catch(() => {});
   });
 

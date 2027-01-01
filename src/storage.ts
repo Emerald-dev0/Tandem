@@ -23,6 +23,10 @@ export interface StoreDriver {
   get(key: string): Promise<string | null>;
   set(key: string, value: string): Promise<void>;
   del(key: string): Promise<void>;
+  /** Atomically get+delete (single-use tokens). */
+  consume(key: string): Promise<string | null>;
+  /** Set only if absent; true when this caller won. */
+  setNx(key: string, value: string): Promise<boolean>;
   incr(key: string): Promise<number>;
   list(prefix: string): Promise<string[]>;
   insertActivity(row: ActivityRow): Promise<void>;
@@ -44,6 +48,16 @@ class MemoryDriver implements StoreDriver {
   }
   async del(key: string) {
     this.map.delete(key);
+  }
+  async consume(key: string) {
+    const v = this.map.get(key) ?? null;
+    this.map.delete(key);
+    return v;
+  }
+  async setNx(key: string, value: string) {
+    if (this.map.has(key)) return false;
+    this.map.set(key, value);
+    return true;
   }
   async incr(key: string) {
     const next = (Number(this.map.get(key)) || 0) + 1;
@@ -72,11 +86,15 @@ class RedisDriver implements StoreDriver {
   constructor(private url: string, private token: string) {}
 
   private async cmd(...segments: string[]): Promise<{ result: unknown }> {
-    const res = await fetch(`${this.url}/${segments.map(encodeURIComponent).join("/")}`, {
+    // Command in the POST body, never the URL path: values can be
+    // encrypted connection blobs / OAuth state and must not hit logs.
+    const res = await fetch(this.url, {
       method: "POST",
-      headers: { Authorization: `Bearer ${this.token}` },
+      headers: { Authorization: `Bearer ${this.token}`, "Content-Type": "application/json" },
+      body: JSON.stringify(segments),
+      signal: AbortSignal.timeout(10000),
     });
-    if (!res.ok) throw new Error(`Upstash error ${res.status}: ${await res.text()}`);
+    if (!res.ok) throw new Error(`Upstash error ${res.status}`);
     return res.json() as Promise<{ result: unknown }>;
   }
 
@@ -89,6 +107,14 @@ class RedisDriver implements StoreDriver {
   }
   async del(key: string) {
     await this.cmd("del", key);
+  }
+  async consume(key: string) {
+    const { result } = await this.cmd("getdel", key);
+    return (result as string | null) ?? null;
+  }
+  async setNx(key: string, value: string) {
+    const { result } = await this.cmd("set", key, value, "NX");
+    return result === "OK";
   }
   async incr(key: string) {
     const { result } = await this.cmd("incr", key);
@@ -170,6 +196,18 @@ class PostgresDriver implements StoreDriver {
     await this.ensureSchema();
     await this.sql`DELETE FROM kv WHERE key = ${key}`;
   }
+  async consume(key: string) {
+    await this.ensureSchema();
+    const rows = (await this.sql`DELETE FROM kv WHERE key = ${key} RETURNING value`) as Record<string, any>[];
+    return rows.length ? ((rows[0] as { value: string }).value ?? null) : null;
+  }
+  async setNx(key: string, value: string) {
+    await this.ensureSchema();
+    const rows = (await this.sql`
+      INSERT INTO kv (key, value) VALUES (${key}, ${value})
+      ON CONFLICT (key) DO NOTHING RETURNING key`) as Record<string, any>[];
+    return rows.length > 0;
+  }
   async incr(key: string) {
     await this.ensureSchema();
     const rows = (await this.sql`
@@ -181,9 +219,16 @@ class PostgresDriver implements StoreDriver {
   }
   async list(prefix: string) {
     await this.ensureSchema();
-    const rows = (await this.sql`
-      SELECT key FROM kv WHERE key LIKE ${`${prefix}%`} ORDER BY key LIMIT 1000`) as Record<string, any>[];
-    return rows.map((r) => (r as { key: string }).key);
+    const escaped = prefix.replace(/[\\%_]/g, (c) => `\\${c}`);
+    const out: string[] = [];
+    for (let offset = 0; ; offset += 1000) {
+      const rows = (await this.sql`
+        SELECT key FROM kv WHERE key LIKE ${`${escaped}%`} ESCAPE '\\'
+        ORDER BY key LIMIT 1000 OFFSET ${offset}`) as Record<string, any>[];
+      out.push(...rows.map((r) => (r as { key: string }).key));
+      if (rows.length < 1000) break;
+    }
+    return out;
   }
   async insertActivity(row: ActivityRow) {
     await this.ensureSchema();
@@ -230,10 +275,10 @@ export function getStorage(): StoreDriver {
   } else if (redisUrl && redisToken) {
     instance = new RedisDriver(redisUrl.replace(/\/$/, ""), redisToken);
   } else {
-    if (process.env.NODE_ENV === "production") {
-      console.warn(
-        "Tandem: no DATABASE_URL / POSTGRES_URL set — using in-memory storage. " +
-          "Data resets on every cold start. Connect Neon Postgres in Vercel → Storage (free, no card)."
+    if ((process.env.NODE_ENV === "production" || process.env.VERCEL === "1") && process.env.ALLOW_MEMORY_STORAGE !== "true") {
+      throw new Error(
+        "Tandem: DATABASE_URL is not set. Refusing in-memory storage in production " +
+          "(connections would vanish on cold start). Connect Neon Postgres, or set ALLOW_MEMORY_STORAGE=true to accept that."
       );
     }
     instance = new MemoryDriver();

@@ -74,7 +74,7 @@ function summarize(event, payload) {
 
 async function notify(botToken, userId, text) {
   if (!botToken) return;
-  await fetch(`https://api.telegram.org/bot${botToken}/sendMessage`, {
+  await fetch(`https://api.telegram.org/bot${botToken}/sendMessage`, { // token in path is Telegram API shape; never log this URL
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ chat_id: userId, text, disable_web_page_preview: true }),
@@ -87,14 +87,27 @@ export const config = { maxDuration: 30 };
 export default async function handler(req, res) {
   if (req.method !== "POST") return res.status(405).json({ ok: false, error: "POST only" });
 
-  // Raw body for HMAC verification.
+  // Raw body for HMAC verification (capped).
   let raw = "";
-  for await (const chunk of req) raw += String(chunk);
+  for await (const chunk of req) {
+    raw += String(chunk);
+    if (raw.length > 1_000_000) return res.status(413).json({ ok: false, error: "too large" });
+  }
 
   const secret = process.env.GITHUB_WEBHOOK_SECRET ?? "";
+  if (!secret) {
+    console.error("Tandem: GITHUB_WEBHOOK_SECRET is not set; refusing GitHub deliveries.");
+    return res.status(500).json({ ok: false, error: "webhook secret not configured" });
+  }
   const sig = req.headers["x-hub-signature-256"];
-  if (secret && !verify(raw, sig, secret)) {
+  if (!verify(raw, sig, secret)) {
     return res.status(401).json({ ok: false, error: "bad signature" });
+  }
+  // Replay protection: one delivery id processes at most once.
+  const delivery = req.headers["x-github-delivery"];
+  if (delivery) {
+    const won = await getStorage().setNx(`tandem:ghdelivery:${delivery}`, "1").catch(() => true);
+    if (!won) return res.status(200).json({ ok: true, duplicate: true });
   }
 
   let payload;
@@ -106,6 +119,8 @@ export default async function handler(req, res) {
 
   const event = String(req.headers["x-github-event"] ?? "ping");
   if (event === "ping") return res.status(200).json({ ok: true, pong: true });
+  const ALLOWED = new Set(["push", "pull_request", "issues", "deployment", "workflow_run", "release", "check_run"]);
+  if (!ALLOWED.has(event)) return res.status(200).json({ ok: true, ignored: true });
 
   const repo = payload.repository?.full_name;
   if (!repo) return res.status(200).json({ ok: true, ignored: true });
@@ -139,7 +154,7 @@ export default async function handler(req, res) {
 
     return res.status(200).json({ ok: true, watchers: watchers.length });
   } catch (err) {
-    console.error("github webhook error:", err);
-    return res.status(500).json({ ok: false, error: err.message ?? String(err) });
+    console.error("github webhook error:", err?.name ?? "error");
+    return res.status(500).json({ ok: false, error: "webhook processing failed" });
   }
 }

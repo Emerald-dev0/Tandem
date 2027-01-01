@@ -19,6 +19,7 @@ import {
   listTasks,
   getConnection,
   removeConnection,
+  listWatchesForRepo,
 } from "../store.js";
 import { escapeHtml, fmtAgo, userFromCtx, withProvider, askConfirm } from "./shared.js";
 import { argsOf } from "./github.js";
@@ -42,9 +43,14 @@ export async function cmdActivity(ctx: Context, args: string[]) {
   );
 }
 
+const WATCH_EVENTS = new Set(["push", "pull_request", "issues", "deployment", "workflow_run", "release", "check_run", "*"]);
 export async function cmdWatch(ctx: Context, args: string[]) {
   const [repo, ...events] = args;
   if (!repo) return ctx.reply('Usage: /watch owner/repo [events…]\nExample: /watch me/my-app push pull_request workflow_run');
+  if (!config.githubWebhookSecret)
+    return ctx.reply("⚠️ GITHUB_WEBHOOK_SECRET is not set on this deployment, so I can't install a verified webhook. Ask the owner to set it first.");
+  const bad = events.filter((e) => !WATCH_EVENTS.has(e));
+  if (bad.length) return ctx.reply(`Unknown event(s): ${bad.map(escapeHtml).join(", ")}. Allowed: ${[...WATCH_EVENTS].join(", ")}`);
   const key = `watch:${repo.replace(/\W/g, "").slice(0, 12)}`;
   await askConfirm(
     ctx,
@@ -57,7 +63,7 @@ export async function cmdWatch(ctx: Context, args: string[]) {
           conn as gh.GithubConn,
           repo,
           `${config.publicBaseUrl}/api/webhooks/github`,
-          config.githubWebhookSecret || "tandem-hook",
+          config.githubWebhookSecret,
           events
         );
         await addWatch(ctx.from!.id, "github", repo, events);
@@ -78,7 +84,25 @@ export async function cmdUnwatch(ctx: Context, args: string[]) {
   }
   await removeWatch(user.telegramUserId, "github", repo);
   await logActivity(user.telegramUserId, "github", "watches.remove", repo);
-  return ctx.reply(`👋 Stopped watching ${escapeHtml(repo)}.`);
+  // Remove the repo webhook too, unless other users still watch this repo.
+  let note = "";
+  try {
+    const others = (await listWatchesForRepo("github", repo)).filter((w) => w.userId !== user.telegramUserId);
+    if (!others.length) {
+      const conn = await getConnection(user.telegramUserId, "github");
+      if (conn) {
+        const removed = await gh.deleteRepoWebhook(
+          conn as gh.GithubConn,
+          repo,
+          `${config.publicBaseUrl}/api/webhooks/github`
+        );
+        note = removed ? " Webhook removed from the repo." : "";
+      }
+    }
+  } catch {
+    note = " The repo webhook could not be removed automatically; delete it in GitHub repo settings if you want it gone.";
+  }
+  return ctx.reply(`👋 Stopped watching ${escapeHtml(repo)}.${note}`);
 }
 
 export async function cmdAlerts(ctx: Context, args: string[]) {
@@ -86,6 +110,7 @@ export async function cmdAlerts(ctx: Context, args: string[]) {
   if (!user) return;
   const [sub, event] = args;
   if (sub === "add" && event) {
+    if (!WATCH_EVENTS.has(event)) return ctx.reply(`Unknown event. Allowed: ${[...WATCH_EVENTS].join(", ")}`);
     await addAlert(user.telegramUserId, "*", event);
     return ctx.reply(`🔔 Alert added for <code>${escapeHtml(event)}</code> events.`, { parse_mode: "HTML" });
   }
@@ -165,7 +190,7 @@ export async function cmdNotifications(ctx: Context, args: string[]) {
 
 export async function cmdPermissions(ctx: Context) {
   return ctx.reply(
-    `🔐 <b>Least privilege</b>\n\nTandem only holds what each operation needs:\n\n` +
+    `🔐 <b>Permissions Tandem holds</b>\n\nThese are broad for some providers; review them honestly:\n\n` +
       PROVIDER_LIST.map((p) => `${p.icon} <b>${p.displayName}</b> — ${escapeHtml(p.scopesHint)}`).join("\n") +
       `\n\nTokens are AES-256-GCM encrypted at rest and never shown back to you.\n/connections to see what's linked.`,
     { parse_mode: "HTML" }
@@ -201,9 +226,13 @@ export async function cmdReconnect(ctx: Context, args: string[]) {
   if (!user) return;
   const [provider] = args;
   if (!provider || !providerDef(provider)) return ctx.reply("Usage: /reconnect <github|vercel|cloudflare|render>");
-  await removeConnection(user.telegramUserId, provider);
-  await logActivity(user.telegramUserId, provider, "disconnected", "reconnect requested");
-  return ctx.reply(`🔄 Old ${escapeHtml(provider)} connection cleared.\n/connect ${escapeHtml(provider)} to link it again.`);
+  const existing = await getConnection(user.telegramUserId, provider);
+  if (!existing) return ctx.reply(`${escapeHtml(provider)} is not connected. Use /connect ${escapeHtml(provider)}.`);
+  return askConfirm(ctx, `reconnect:${provider}`, `Disconnect <b>${escapeHtml(provider)}</b> so you can reconnect it?`, "🔄 Yes, clear it", async () => {
+    await removeConnection(user.telegramUserId, provider);
+    await logActivity(user.telegramUserId, provider, "disconnected", "reconnect requested");
+    await ctx.reply(`🔄 Old ${escapeHtml(provider)} connection cleared.\n/connect ${escapeHtml(provider)} to link it again.`);
+  });
 }
 
 export function register(bot: Telegraf) {

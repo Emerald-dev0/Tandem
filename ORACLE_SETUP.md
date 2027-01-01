@@ -150,9 +150,9 @@ sudo apt update && sudo apt upgrade -y
 sudo apt install -y git curl
 ```
 
-**2. Install Node.js 20:**
+**2. Install Node.js 22 LTS (20.9+ required):**
 ```bash
-curl -fsSL https://deb.nodesource.com/setup_20.x | sudo -E bash -
+curl -fsSL https://deb.nodesource.com/setup_22.x | sudo -E bash -
 sudo apt install -y nodejs
 node --version   # should show v20.x
 ```

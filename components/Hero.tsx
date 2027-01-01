@@ -5,7 +5,7 @@ export function Hero() {
   return (
     <header className="wrap hero" id="top">
       <div className="badge rise rise-1">
-        <span className="pulse" /> LIVE ON TELEGRAM · v0.4
+        <span className="pulse" /> ON TELEGRAM · v0.4.1
       </div>
       <h1 className="rise rise-2">
         <span className="line thin">Your dev stack.</span>
@@ -21,11 +21,11 @@ export function Hero() {
           className="btn btn-primary btn-lg"
           href="https://t.me/tandem_devops_bot"
           target="_blank"
-          rel="noopener"
+          rel="noopener noreferrer"
         >
           <Icon name="tg" /> Start on Telegram
         </a>
-        <a className="btn btn-ghost btn-lg" href="#features">
+        <a className="btn btn-ghost btn-lg" href="#how">
           <Icon name="play" /> See how it works
         </a>
       </div>
@@ -34,14 +34,14 @@ export function Hero() {
           <Icon name="lock" /> AES-256 encrypted tokens
         </span>
         <span className="t-item">
-          <Icon name="flash" /> Replies in seconds
+          <Icon name="flash" /> Replies in chat
         </span>
         <span className="t-item">
           <Icon name="shield" /> Confirm before anything breaks
         </span>
       </div>
 
-      <div className="stage rise rise-5">
+      <div className="stage rise rise-5" aria-hidden="true">
         <div className="stage-glow" />
         <div className="float-chip fc-a">
           <Icon name="star" /> Starred <b>octo/calder-api</b>

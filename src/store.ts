@@ -8,7 +8,7 @@
  */
 
 import { getStorage } from "./storage.js";
-import { encrypt, decrypt } from "./vault.js";
+import { encrypt, decrypt, sha256Hex } from "./vault.js";
 
 export interface TandemUser {
   telegramUserId: number;
@@ -68,7 +68,7 @@ export interface Task {
   id: string;
   workflow: string;
   args: string[];
-  status: "running" | "done" | "failed";
+  status: "running" | "done" | "failed" | "partial";
   steps: TaskStep[];
   createdAt: string;
   updatedAt: string;
@@ -80,7 +80,8 @@ const userKey = (id: number) => `tandem:user:${id}`;
 const connsKey = (id: number) => `tandem:conns:${id}`;
 const pendingKey = (id: number) => `tandem:pending:${id}`;
 const settingsKey = (id: number) => `tandem:settings:${id}`;
-const oauthStateKey = (nonce: string) => `tandem:oauth:state:${nonce}`;
+// Only the hash is stored: a DB read must not reveal live connect links.
+const oauthStateKey = (nonce: string) => `tandem:oauth:state:${sha256Hex(nonce)}`;
 const watchKey = (id: number, provider: string, repo: string) =>
   `tandem:watch:${id}:${provider}:${repo.toLowerCase()}`;
 const alertKey = (id: number, provider: string, event: string) =>
@@ -166,7 +167,7 @@ export async function saveConnection(
     identity,
     connectedAt: new Date().toISOString(),
     authType,
-    tokenEnc: encrypt(token.trim()),
+    tokenEnc: encrypt(token.trim(), `${userId}:${provider}`),
   };
   await kv.set(connsKey(userId), JSON.stringify(conns));
 
@@ -183,12 +184,13 @@ export async function getConnection(
 ): Promise<{ identity?: string; connectedAt: string; authType: AuthType; token: string } | undefined> {
   const conn = (await readConns(userId))[provider];
   if (!conn) return undefined;
-  return {
-    identity: conn.identity,
-    connectedAt: conn.connectedAt,
-    authType: conn.authType,
-    token: decrypt(conn.tokenEnc),
-  };
+  let token: string;
+  try {
+    token = decrypt(conn.tokenEnc, `${userId}:${provider}`);
+  } catch {
+    token = decrypt(conn.tokenEnc); // legacy rows written before AAD binding
+  }
+  return { identity: conn.identity, connectedAt: conn.connectedAt, authType: conn.authType, token };
 }
 
 /** List connections WITHOUT tokens — safe to display. */
@@ -218,9 +220,16 @@ export async function removeConnection(userId: number, provider: string): Promis
 
 // ── Conversation state (survives cold starts) ───────────────────────
 
+const PENDING_TTL_MS = 10 * 60 * 1000;
 export async function getPending(userId: number): Promise<PendingState | undefined> {
   const raw = await getStorage().get(pendingKey(userId));
-  return raw ? (JSON.parse(raw) as PendingState) : undefined;
+  if (!raw) return undefined;
+  const pending = JSON.parse(raw) as PendingState;
+  if (Date.now() - new Date(pending.startedAt).getTime() > PENDING_TTL_MS) {
+    await clearPending(userId);
+    return undefined;
+  }
+  return pending;
 }
 
 export async function setPending(userId: number, state: PendingState): Promise<void> {
@@ -240,16 +249,28 @@ export async function saveOAuthState(nonce: string, userId: number, provider: st
   );
 }
 
+function parseOAuthState(raw: string | null): { userId: number; provider: string } | null {
+  if (!raw) return null;
+  try {
+    const parsed = JSON.parse(raw) as { userId: number; provider: string; createdAt: string };
+    if (Date.now() - new Date(parsed.createdAt).getTime() > OAUTH_STATE_TTL_MS) return null;
+    if (!Number.isFinite(parsed.userId) || !parsed.provider) return null;
+    return { userId: parsed.userId, provider: parsed.provider };
+  } catch {
+    return null;
+  }
+}
+
+/** Look without consuming (OAuth start step). Never extends the TTL. */
+export async function peekOAuthState(nonce: string): Promise<{ userId: number; provider: string } | null> {
+  return parseOAuthState(await getStorage().get(oauthStateKey(nonce)));
+}
+
 export async function consumeOAuthState(
   nonce: string
 ): Promise<{ userId: number; provider: string } | null> {
-  const kv = getStorage();
-  const raw = await kv.get(oauthStateKey(nonce));
-  if (!raw) return null;
-  await kv.del(oauthStateKey(nonce)); // single use
-  const parsed = JSON.parse(raw) as { userId: number; provider: string; createdAt: string };
-  if (Date.now() - new Date(parsed.createdAt).getTime() > OAUTH_STATE_TTL_MS) return null;
-  return { userId: parsed.userId, provider: parsed.provider };
+  // Atomic get+delete: concurrent callbacks cannot both spend one state.
+  return parseOAuthState(await getStorage().consume(oauthStateKey(nonce)));
 }
 
 // ── Settings ────────────────────────────────────────────────────────

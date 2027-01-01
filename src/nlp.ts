@@ -36,7 +36,7 @@ const RULES: Rule[] = [
     }),
   },
   {
-    re: /^(?:deploy|ship|push)\s+(?:my\s+)?([\w./-]+)(?:\s+(?:to|on)\s+(vercel|render))?(?:\s+(?:from|branch)\s+([\w./-]+))?$/i,
+    re: /^(?:deploy|ship)\s+(?:my\s+)?([\w./-]+)(?:\s+(?:to|on)\s+(vercel|render))?(?:\s+(?:from|branch)\s+([\w./-]+))?$/i,
     build: (m) => ({
       command: "deploy",
       args: [m[2] ? m[2].toLowerCase() : "vercel", m[1], m[3] ?? "main"],
@@ -107,10 +107,7 @@ const RULES: Rule[] = [
     re: /^(?:help|what can you do|commands?|how do i)$/i,
     build: () => ({ command: "help", args: [], confidence: "exact", echo: "show help" }),
   },
-  {
-    re: /^(?:create|make|new)\s+(?:a\s+)?(?:workflow\s+)?(?:called\s+)?ship[\s-]?it\s*(?:for\s+)?([\w-]+)?\s*$/i,
-    build: (m) => ({ command: "run", args: ["ship-it", ...(m[1] ? [m[1]] : [])], confidence: "exact", echo: "run the ship-it workflow" }),
-  },
+
   {
     re: /^(?:run|start|execute)\s+(?:the\s+)?(?:workflow\s+)?([\w-]+)\s*(.*)$/i,
     build: (m) => ({

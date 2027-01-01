@@ -161,7 +161,7 @@ export function Features() {
               <ThreadMock />
               <div className="break-chip" style={{ right: 26, bottom: -14 }}>
                 <Icon name="check" style={{ color: "#1A9E6B" }} /> Repository
-                created <span className="sub">· 1.2s</span>
+                created
               </div>
             </div>
             <div className="cell-txt">

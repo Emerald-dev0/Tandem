@@ -17,26 +17,26 @@ export function Footer() {
           <a
             href="https://github.com/Emerald-dev0/Tandem"
             target="_blank"
-            rel="noopener"
+            rel="noopener noreferrer"
           >
             <Icon name="gh" /> GitHub
           </a>
           <a
             href="https://github.com/Emerald-dev0/Tandem/blob/main/SECURITY.md"
             target="_blank"
-            rel="noopener"
+            rel="noopener noreferrer"
           >
             <Icon name="shield" /> Security
           </a>
           <a
             href="https://t.me/tandem_devops_bot"
             target="_blank"
-            rel="noopener"
+            rel="noopener noreferrer"
           >
             <Icon name="tg" /> Telegram
           </a>
         </div>
-        <div>© 2026 Tandem · Built for builders</div>
+        <div>© {new Date().getFullYear()} Tandem · Built for builders</div>
       </div>
     </footer>
   );

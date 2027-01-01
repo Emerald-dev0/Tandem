@@ -17,14 +17,33 @@ import { checkLimit } from "../ratelimit.js";
 import { randomHex } from "../vault.js";
 
 export function escapeHtml(s: string): string {
-  return String(s).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+  return String(s)
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;");
+}
+
+/** Only https URLs may land in href attributes. */
+export function safeHref(url: string): string {
+  try {
+    const u = new URL(String(url));
+    return u.protocol === "https:" ? escapeHtml(u.toString()) : "#";
+  } catch {
+    return "#";
+  }
 }
 
 /** Anything that looks like a provider/bot token must never be echoed. */
 export function looksSecret(text: string): boolean {
-  return /(ghp_|gho_|ghu_|ghs_|github_pat_|sk-[A-Za-z0-9]|glpat-|xox[baprs]-|AKIA[0-9A-Z]{16}|Bearer\s+[A-Za-z0-9]|^\s*\d+:[A-Za-z0-9_-]{30,})/.test(
-    text
-  );
+  const t = String(text ?? "").trim();
+  if (
+    /(ghp_|gho_|ghu_|ghs_|github_pat_|sk-[A-Za-z0-9]|glpat-|xox[baprs]-|AKIA[0-9A-Z]{16}|Bearer\s+[A-Za-z0-9]|^\s*\d+:[A-Za-z0-9_-]{30,}|-----BEGIN [A-Z ]*PRIVATE KEY-----)/.test(t)
+  )
+    return true;
+  // Generic provider tokens (Vercel/Cloudflare/Render style): one long
+  // opaque token with no spaces. Ordinary sentences never match.
+  return /^[A-Za-z0-9._~+/=-]{32,}$/.test(t) && /[A-Za-z]/.test(t) && /[0-9]/.test(t);
 }
 
 export async function userFromCtx(ctx: Context): Promise<TandemUser | null> {
@@ -58,7 +77,8 @@ export async function withProvider(
   ctx: Context,
   provider: string,
   action: string,
-  fn: (conn: ProviderConn, user: TandemUser) => Promise<string | ProviderResult | void>
+  fn: (conn: ProviderConn, user: TandemUser) => Promise<string | ProviderResult | void>,
+  opts: { logActivity?: boolean } = {}
 ): Promise<void> {
   const user = await userFromCtx(ctx);
   if (!user) return void (await ctx.reply("I couldn't identify your Telegram account."));
@@ -84,15 +104,32 @@ export async function withProvider(
 
   try {
     const result = await fn({ authType: conn.authType, token: conn.token, identity: conn.identity }, user);
-    await logActivity(user.telegramUserId, provider, action).catch(() => {});
+    // Log only after the operation actually succeeded. Callers that merely
+    // ask for confirmation pass logActivity:false; the confirmed run logs.
+    if (opts.logActivity !== false)
+      await logActivity(user.telegramUserId, provider, action).catch(() => {});
+    const replyChunked = async (text: string, extra?: Record<string, unknown>) => {
+      const chunks: string[] = [];
+      let current = "";
+      for (const line of text.split("\n")) {
+        if (current && current.length + line.length + 1 > 3900) {
+          chunks.push(current);
+          current = line.slice(0, 3900);
+        } else current = current ? `${current}\n${line}` : line;
+      }
+      if (current) chunks.push(current);
+      for (let i = 0; i < chunks.length; i++) {
+        await ctx.reply(chunks[i], {
+          parse_mode: "HTML",
+          link_preview_options: { is_disabled: true },
+          ...(i === chunks.length - 1 ? (extra ?? {}) : {}),
+        } as Parameters<typeof ctx.reply>[1]);
+      }
+    };
     if (typeof result === "string") {
-      await ctx.reply(result, { parse_mode: "HTML", link_preview_options: { is_disabled: true } });
+      await replyChunked(result);
     } else if (result && typeof result.text === "string") {
-      await ctx.reply(result.text, {
-        parse_mode: "HTML",
-        link_preview_options: { is_disabled: true },
-        ...(result.extra ?? {}),
-      } as Parameters<typeof ctx.reply>[1]);
+      await replyChunked(result.text, result.extra);
     }
   } catch (err) {
     await ctx.reply(formatError(err), { parse_mode: "HTML" });
@@ -101,22 +138,39 @@ export async function withProvider(
 
 export function formatError(err: unknown): string {
   if (err instanceof ProviderError) {
-    return `❌ ${escapeHtml(err.message)}${err.hint ? `\n\n💡 ${escapeHtml(err.hint)}` : ""}`;
+    return `❌ ${escapeHtml(err.message.slice(0, 500))}${err.hint ? `\n\n💡 ${escapeHtml(err.hint.slice(0, 300))}` : ""}`;
   }
-  return `❌ ${escapeHtml(String((err as Error)?.message ?? err))}`;
+  console.error("Tandem error:", (err as Error)?.name ?? "error");
+  return "❌ Something went wrong on my side. Please try again in a moment.";
 }
 
 // ── Destructive-action confirmations ────────────────────────────────
 
 type ConfirmFn = () => Promise<void>;
-const confirmRegistry = new Map<string, ConfirmFn>();
+interface ConfirmEntry {
+  ownerId: number;
+  chatId: number;
+  expiresAt: number;
+  run: ConfirmFn;
+}
+// In-memory by necessity (closures). On serverless, a confirmation created
+// on one instance cannot run on another; it expires and the user retries.
+// It can never run for the wrong user/chat: binding is checked below.
+const confirmRegistry = new Map<string, ConfirmEntry>();
 
 export function askConfirm(ctx: Context, key: string, question: string, yesLabel: string, run: ConfirmFn) {
-  // Unique per confirmation and per user — two users confirming similar
-  // actions can never trigger each other's closures.
-  const scopedKey = `${ctx.from?.id ?? 0}:${randomHex(6)}:${key}`.slice(0, 56);
-  confirmRegistry.set(scopedKey, run);
-  // Auto-expire keys so the map can't grow forever.
+  const ownerId = ctx.from?.id ?? 0;
+  const limit = checkLimit(ownerId, "destructive");
+  if (!limit.ok) {
+    return ctx.reply(`⏳ Too many destructive actions — try again in ${limit.retryAfterSec}s.`);
+  }
+  const scopedKey = `${ownerId}:${randomHex(8)}:${key}`.slice(0, 56);
+  confirmRegistry.set(scopedKey, {
+    ownerId,
+    chatId: ctx.chat?.id ?? 0,
+    expiresAt: Date.now() + 10 * 60 * 1000,
+    run,
+  });
   setTimeout(() => confirmRegistry.delete(scopedKey), 10 * 60 * 1000).unref?.();
   return ctx.reply(`⚠️ ${question}`, {
     parse_mode: "HTML",
@@ -127,11 +181,14 @@ export function askConfirm(ctx: Context, key: string, question: string, yesLabel
   });
 }
 
-export async function runConfirm(key: string): Promise<boolean> {
-  const fn = confirmRegistry.get(key);
-  if (!fn) return false;
+export async function runConfirm(key: string, ctx: Context): Promise<boolean> {
+  const entry = confirmRegistry.get(key);
+  if (!entry) return false;
+  // Only the requesting user, in the same chat, may confirm.
+  if (entry.ownerId !== (ctx.from?.id ?? -1) || entry.chatId !== (ctx.chat?.id ?? -1)) return false;
   confirmRegistry.delete(key);
-  await fn();
+  if (Date.now() > entry.expiresAt) return false;
+  await entry.run();
   return true;
 }
 

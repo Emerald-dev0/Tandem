@@ -4,7 +4,7 @@
 
 import { Telegraf, Context, Markup } from "telegraf";
 import * as gh from "../providers/github.js";
-import { withProvider, escapeHtml, fmtAgo, askConfirm, formatError } from "./shared.js";
+import { withProvider, escapeHtml, fmtAgo, askConfirm, formatError, safeHref } from "./shared.js";
 import { config } from "../config.js";
 
 function argsOf(ctx: Context): string[] {
@@ -26,7 +26,7 @@ export async function cmdRepos(ctx: Context, args: string[]) {
     const lines = repos.map(
       (r, i) =>
         `${String((page - 1) * REPOS_PER_PAGE + i + 1).padStart(2, " ")}. ` +
-        `${r.private ? "🔒" : "🌐"} <a href="${r.url}">${escapeHtml(r.fullName)}</a>` +
+        `${r.private ? "🔒" : "🌐"} <a href="${safeHref(r.url)}">${escapeHtml(r.fullName)}</a>` +
         `${r.description ? ` — ${escapeHtml(r.description.slice(0, 40))}` : ""} <i>${fmtAgo(r.updatedAt)}</i>`
     );
     return {
@@ -50,7 +50,7 @@ export async function cmdCreateRepo(ctx: Context, args: string[]) {
   if (!name) {
     return ctx.reply('Usage: /create_repo <name> [private|public] [description]\nOr say "create a private repo called my-app".');
   }
-  await withProvider(ctx, "github", "repos.create", async (conn) => {
+  const doCreate = async () => withProvider(ctx, "github", "repos.create", async (conn) => {
     const repo = await gh.createRepo(conn, name, {
       isPrivate: (visibility ?? "private").toLowerCase() !== "public",
       description: desc.join(" ") || undefined,
@@ -58,10 +58,14 @@ export async function cmdCreateRepo(ctx: Context, args: string[]) {
     });
     return (
       `✅ <b>Repository created</b>\n\n` +
-      `📂 <a href="${repo.url}">${escapeHtml(repo.fullName)}</a> (${repo.private ? "private" : "public"})\n\n` +
-      `Next: /deploy vercel ${escapeHtml(repo.fullName)}`
+      `📂 <a href="${safeHref(repo.url)}">${escapeHtml(repo.fullName)}</a> (${repo.private ? "private" : "public"})\n\n` +
+      `Next: /create-project ${escapeHtml(name)} ${escapeHtml(repo.fullName)} then /deploy ${escapeHtml(name)}`
     );
   });
+  if ((visibility ?? "private").toLowerCase() === "public") {
+    return askConfirm(ctx, `repocreate:${name}`, `Create <b>PUBLIC</b> repo <b>${escapeHtml(name)}</b>? Anyone on the internet can see it.`, "🌐 Yes, make it public", doCreate);
+  }
+  return doCreate();
 }
 
 export async function cmdRepo(ctx: Context, args: string[]) {
@@ -70,7 +74,7 @@ export async function cmdRepo(ctx: Context, args: string[]) {
   await withProvider(ctx, "github", "repos.get", async (conn) => {
     const r = await gh.getRepo(conn, full);
     return (
-      `📂 <b><a href="${r.url}">${escapeHtml(r.fullName)}</a></b>\n\n` +
+      `📂 <b><a href="${safeHref(r.url)}">${escapeHtml(r.fullName)}</a></b>\n\n` +
       `${r.description ? `${escapeHtml(r.description)}\n\n` : ""}` +
       `${r.private ? "🔒 private" : "🌐 public"} · ${escapeHtml(r.language ?? "—")} · ⭐ ${r.stars} · 🐞 ${r.openIssues} open issues\n` +
       `Default branch: <code>${escapeHtml(r.defaultBranch)}</code>\n\n` +
@@ -97,9 +101,11 @@ export async function cmdCommit(ctx: Context, args: string[]) {
   if (!full || !path || !message || !content.length) {
     return ctx.reply('Usage: /commit owner/name <path> <message> <content…>\n(For multi-line files, use the repo file flow in Phase 3.5.)');
   }
-  await withProvider(ctx, "github", "files.commit", async (conn) => {
-    const r = await gh.commitFile(conn, full, path, content.join(" "), message);
-    return `✅ Committed to <code>${escapeHtml(path)}</code>\n${r.htmlUrl ? `<a href="${r.htmlUrl}">view commit</a>` : `sha <code>${(r.commitSha ?? "").slice(0, 8)}</code>`}`;
+  return askConfirm(ctx, `commit:${full}:${path}`, `Commit to <code>${escapeHtml(path)}</code> in <b>${escapeHtml(full)}</b>?`, "✅ Yes, commit", async () => {
+    await withProvider(ctx, "github", "files.commit", async (conn) => {
+      const r = await gh.commitFile(conn, full, path, content.join(" "), message);
+      return `✅ Committed to <code>${escapeHtml(path)}</code>\n${r.htmlUrl ? `<a href="${safeHref(r.htmlUrl)}">view commit</a>` : `sha <code>${(r.commitSha ?? "").slice(0, 8)}</code>`}`;
+    });
   });
 }
 
@@ -132,7 +138,7 @@ export async function cmdPrs(ctx: Context, args: string[]) {
     return `🔀 <b>Pull requests</b> — ${escapeHtml(full)}\n\n${prs
       .map(
         (p) =>
-          `${p.draft ? "📝" : "🔀"} #${p.number} <a href="${p.url}">${escapeHtml(p.title)}</a> <code>${escapeHtml(p.head)}→${escapeHtml(p.base)}</code> [${p.state}]`
+          `${p.draft ? "📝" : "🔀"} #${p.number} <a href="${safeHref(p.url)}">${escapeHtml(p.title)}</a> <code>${escapeHtml(p.head)}→${escapeHtml(p.base)}</code> [${p.state}]`
       )
       .join("\n")}`;
   });
@@ -143,7 +149,7 @@ export async function cmdPr(ctx: Context, args: string[]) {
   if (sub === "create" && full && a && rest.length) {
     return withProvider(ctx, "github", "prs.create", async (conn) => {
       const p = await gh.createPR(conn, full, rest.slice(1).join(" ") || `Merge ${a} into ${rest[0]}`, a, rest[0]);
-      return `✅ PR #${p.number} opened: <a href="${p.url}">${escapeHtml(p.title)}</a>`;
+      return `✅ PR #${p.number} opened: <a href="${safeHref(p.url)}">${escapeHtml(p.title)}</a>`;
     });
   }
   if (sub === "view" && full && a) {
@@ -151,7 +157,7 @@ export async function cmdPr(ctx: Context, args: string[]) {
       const p = await gh.getPR(conn, full, Number(a));
       return (
         `🔀 <b>PR #${p.number}</b> [${escapeHtml(p.state)}${p.draft ? " · draft" : ""}]\n` +
-        `<a href="${p.url}">${escapeHtml(p.title)}</a>\n\n` +
+        `<a href="${safeHref(p.url)}">${escapeHtml(p.title)}</a>\n\n` +
         `${p.body ? `${escapeHtml(p.body)}\n\n` : ""}` +
         `<code>${escapeHtml(p.head)} → ${escapeHtml(p.base)}</code> · ${p.changedFiles} file(s) · by @${escapeHtml(p.author)}\n` +
         `Mergeable: ${p.mergeable === false ? "no (conflicts)" : "yes"}\n\n` +
@@ -162,14 +168,17 @@ export async function cmdPr(ctx: Context, args: string[]) {
   if (sub === "comment" && full && a && rest.length) {
     return withProvider(ctx, "github", "prs.comment", async (conn) => {
       const c = await gh.commentPR(conn, full, Number(a), rest.join(" "));
-      return `💬 Commented on PR #${a}${c.url ? ` — <a href="${c.url}">view</a>` : ""}`;
+      return `💬 Commented on PR #${a}${c.url ? ` — <a href="${safeHref(c.url)}">view</a>` : ""}`;
     });
   }
   if ((sub === "close" || sub === "reopen") && full && a) {
-    return withProvider(ctx, "github", `prs.${sub}`, async (conn) => {
+    const doIt = async () => withProvider(ctx, "github", `prs.${sub}`, async (conn) => {
       await gh.setPRState(conn, full, Number(a), sub === "close" ? "closed" : "open");
       return sub === "close" ? `✅ PR #${a} closed.` : `✅ PR #${a} reopened.`;
     });
+    if (sub === "close")
+      return askConfirm(ctx, `prclose:${full}:${a}`, `Close PR #${escapeHtml(a)} in <b>${escapeHtml(full)}</b> without merging?`, "✅ Yes, close it", doIt);
+    return doIt();
   }
   if (sub === "merge" && full && a) {
     const key = `prmerge:${full.replace(/\W/g, "")}:${a}`;
@@ -200,7 +209,7 @@ export async function cmdIssues(ctx: Context, args: string[]) {
     const issues = await gh.listIssues(conn, full, (state as any) ?? "open");
     if (!issues.length) return "🈳 No issues.";
     return `🐞 <b>Issues</b> — ${escapeHtml(full)}\n\n${issues
-      .map((i) => `${i.state === "open" ? "🟢" : "🟣"} #${i.number} <a href="${i.url}">${escapeHtml(i.title)}</a>${i.labels.length ? ` [${i.labels.map(escapeHtml).join(", ")}]` : ""}`)
+      .map((i) => `${i.state === "open" ? "🟢" : "🟣"} #${i.number} <a href="${safeHref(i.url)}">${escapeHtml(i.title)}</a>${i.labels.length ? ` [${i.labels.map(escapeHtml).join(", ")}]` : ""}`)
       .join("\n")}`;
   });
 }
@@ -209,8 +218,8 @@ export async function cmdIssue(ctx: Context, args: string[]) {
   const [sub, full, a, ...rest] = args;
   if (sub === "open" && full && a) {
     return withProvider(ctx, "github", "issues.create", async (conn) => {
-      const i = await gh.createIssue(conn, full, rest.join(" ") || a, undefined);
-      return `✅ Issue #${i.number}: <a href="${i.url}">${escapeHtml(i.title)}</a>`;
+      const i = await gh.createIssue(conn, full, [a, ...rest].join(" "), undefined);
+      return `✅ Issue #${i.number}: <a href="${safeHref(i.url)}">${escapeHtml(i.title)}</a>`;
     });
   }
   if (sub === "view" && full && a) {
@@ -218,7 +227,7 @@ export async function cmdIssue(ctx: Context, args: string[]) {
       const i = await gh.getIssue(conn, full, Number(a));
       return (
         `🐞 <b>Issue #${i.number}</b> [${escapeHtml(i.state)}]\n` +
-        `<a href="${i.url}">${escapeHtml(i.title)}</a>\n\n` +
+        `<a href="${safeHref(i.url)}">${escapeHtml(i.title)}</a>\n\n` +
         `${i.body ? `${escapeHtml(i.body)}\n\n` : ""}` +
         `${i.labels.length ? `Labels: ${i.labels.map(escapeHtml).join(", ")}\n` : ""}` +
         `${i.assignees.length ? `Assignees: ${i.assignees.map((u) => `@${escapeHtml(u)}`).join(", ")}\n` : ""}` +
@@ -230,7 +239,7 @@ export async function cmdIssue(ctx: Context, args: string[]) {
   if (sub === "comment" && full && a && rest.length) {
     return withProvider(ctx, "github", "issues.comment", async (conn) => {
       const c = await gh.commentIssue(conn, full, Number(a), rest.join(" "));
-      return `💬 Commented on issue #${a}${c.url ? ` — <a href="${c.url}">view</a>` : ""}`;
+      return `💬 Commented on issue #${a}${c.url ? ` — <a href="${safeHref(c.url)}">view</a>` : ""}`;
     });
   }
   if (sub === "label" && full && a && rest.length) {
@@ -240,10 +249,13 @@ export async function cmdIssue(ctx: Context, args: string[]) {
     });
   }
   if ((sub === "close" || sub === "reopen") && full && a) {
-    return withProvider(ctx, "github", `issues.${sub}`, async (conn) => {
+    const doIt = async () => withProvider(ctx, "github", `issues.${sub}`, async (conn) => {
       await gh.setIssueState(conn, full, Number(a), sub === "close" ? "closed" : "open");
       return sub === "close" ? `✅ Issue #${a} closed.` : `✅ Issue #${a} reopened.`;
     });
+    if (sub === "close")
+      return askConfirm(ctx, `issueclose:${full}:${a}`, `Close issue #${escapeHtml(a)} in <b>${escapeHtml(full)}</b>?`, "✅ Yes, close it", doIt);
+    return doIt();
   }
   return ctx.reply(
     "Usage:\n" +
@@ -260,7 +272,7 @@ export async function cmdReleases(ctx: Context, args: string[]) {
     const rs = await gh.listReleases(conn, full);
     if (!rs.length) return "🈳 No releases.";
     return `🏷 <b>Releases</b> — ${escapeHtml(full)}\n\n${rs
-      .map((r: { url: string; tag: string; name?: string; publishedAt?: string }) => `🏷 <a href="${r.url}">${escapeHtml(r.tag)}</a> ${escapeHtml(r.name ?? "")} <i>${fmtAgo(r.publishedAt)}</i>`)
+      .map((r: { url: string; tag: string; name?: string; publishedAt?: string }) => `🏷 <a href="${safeHref(r.url)}">${escapeHtml(r.tag)}</a> ${escapeHtml(r.name ?? "")} <i>${fmtAgo(r.publishedAt)}</i>`)
       .join("\n")}`;
   });
 }
@@ -268,24 +280,30 @@ export async function cmdReleases(ctx: Context, args: string[]) {
 export async function cmdRelease(ctx: Context, args: string[]) {
   const [full, tag, ...rest] = args;
   if (!full || !tag) return ctx.reply("Usage: /release owner/name <tag> [notes…]");
-  await withProvider(ctx, "github", "releases.create", async (conn) => {
-    const r = await gh.createRelease(conn, full, tag, tag, rest.join(" ") || undefined);
-    return `✅ Release ${escapeHtml(r.tag)}: <a href="${r.url}">view</a>`;
+  return askConfirm(ctx, `release:${full}:${tag}`, `Publish release <b>${escapeHtml(tag)}</b> on <b>${escapeHtml(full)}</b>?`, "🏷 Yes, publish", async () => {
+    await withProvider(ctx, "github", "releases.create", async (conn) => {
+      const r = await gh.createRelease(conn, full, tag, tag, rest.join(" ") || undefined);
+      return `✅ Release ${escapeHtml(r.tag)}: <a href="${safeHref(r.url)}">view</a>`;
+    });
   });
 }
 
 export async function cmdRuns(ctx: Context, args: string[]) {
   const [sub, full, id] = args;
   if (sub === "cancel" && full && id) {
-    return withProvider(ctx, "github", "runs.cancel", async (conn) => {
-      await gh.cancelRun(conn, full, Number(id));
-      return `🚫 Run ${id} is being cancelled.`;
+    return askConfirm(ctx, `runcancel:${full}:${id}`, `Cancel workflow run ${escapeHtml(id)} in <b>${escapeHtml(full)}</b>?`, "🚫 Yes, cancel it", async () => {
+      await withProvider(ctx, "github", "runs.cancel", async (conn) => {
+        await gh.cancelRun(conn, full, Number(id));
+        return `🚫 Run ${id} is being cancelled.`;
+      });
     });
   }
   if (sub === "rerun" && full && id) {
-    return withProvider(ctx, "github", "runs.rerun", async (conn) => {
-      await gh.rerunRun(conn, full, Number(id));
-      return `🔁 Run ${id} re-queued. Check /runs ${escapeHtml(full)} shortly.`;
+    return askConfirm(ctx, `runrerun:${full}:${id}`, `Re-run workflow run ${escapeHtml(id)} in <b>${escapeHtml(full)}</b>? It may repeat deployments or other side effects.`, "🔁 Yes, re-run", async () => {
+      await withProvider(ctx, "github", "runs.rerun", async (conn) => {
+        await gh.rerunRun(conn, full, Number(id));
+        return `🔁 Run ${id} re-queued. Check /runs ${escapeHtml(full)} shortly.`;
+      });
     });
   }
   const repo = sub && !id ? sub : full;
@@ -295,7 +313,7 @@ export async function cmdRuns(ctx: Context, args: string[]) {
     if (!runs.length) return "🈳 No workflow runs.";
     const icon = (c?: string | null) => (c === "success" ? "✅" : c === "failure" ? "❌" : c === "cancelled" ? "🚫" : "🔄");
     return `⚙️ <b>Workflow runs</b> — ${escapeHtml(repo)}\n\n${runs
-      .map((r: { conclusion?: string | null; status?: string; url: string; name: string; branch?: string | null; createdAt: string; id?: number }) => `${icon(r.conclusion ?? r.status)} <a href="${r.url}">${escapeHtml(r.name)}</a> — ${escapeHtml(r.branch ?? "")} <i>${fmtAgo(r.createdAt)}</i> <code>${r.id ?? ""}</code>`)
+      .map((r: { conclusion?: string | null; status?: string; url: string; name: string; branch?: string | null; createdAt: string; id?: number }) => `${icon(r.conclusion ?? r.status)} <a href="${safeHref(r.url)}">${escapeHtml(r.name)}</a> — ${escapeHtml(r.branch ?? "")} <i>${fmtAgo(r.createdAt)}</i> <code>${r.id ?? ""}</code>`)
       .join("\n")}`;
   });
 }
@@ -303,9 +321,11 @@ export async function cmdRuns(ctx: Context, args: string[]) {
 export async function cmdWorkflow(ctx: Context, args: string[]) {
   const [sub, full, wf, ref] = args;
   if (sub === "run" && full && wf) {
-    return withProvider(ctx, "github", "runs.trigger", async (conn) => {
-      const r = await gh.triggerWorkflow(conn, full, wf, ref ?? "main");
-      return `🚀 Workflow <code>${escapeHtml(r.workflow)}</code> dispatched on <code>${escapeHtml(r.ref)}</code>.\nCheck /runs ${escapeHtml(full)} in a moment.`;
+    return askConfirm(ctx, `wf:${full}:${wf}`, `Trigger workflow <code>${escapeHtml(wf)}</code> in <b>${escapeHtml(full)}</b> on <code>${escapeHtml(ref ?? "main")}</code>?`, "🚀 Yes, trigger it", async () => {
+      await withProvider(ctx, "github", "runs.trigger", async (conn) => {
+        const r = await gh.triggerWorkflow(conn, full, wf, ref ?? "main");
+        return `🚀 Workflow <code>${escapeHtml(r.workflow)}</code> dispatched on <code>${escapeHtml(r.ref)}</code>.\nCheck /runs ${escapeHtml(full)} in a moment.`;
+      });
     });
   }
   if (!full) return ctx.reply("Usage:\n/workflow owner/name — list workflows\n/workflow run owner/name <workflow-file-or-name> [ref]");
@@ -336,16 +356,16 @@ export async function cmdSearch(ctx: Context, args: string[]) {
   if (!q) return ctx.reply('Usage: /search <query>\nExample: /search react dashboard\nOr say "search for login bug".');
   await withProvider(ctx, "github", "search", async (conn) => {
     const [repos, issues] = await Promise.all([
-      gh.searchRepos(conn, q, 5).catch(() => []),
-      gh.searchIssues(conn, q, 5).catch(() => []),
+      gh.searchRepos(conn, q, 5),
+      gh.searchIssues(conn, q, 5),
     ]);
     const repoLines = repos.map(
       (r: { fullName: string; url: string; stars: number; description?: string }) =>
-        `⭐ ${r.stars} <a href="${r.url}">${escapeHtml(r.fullName)}</a>${r.description ? ` — ${escapeHtml(r.description.slice(0, 40))}` : ""}`
+        `⭐ ${r.stars} <a href="${safeHref(r.url)}">${escapeHtml(r.fullName)}</a>${r.description ? ` — ${escapeHtml(r.description.slice(0, 40))}` : ""}`
     );
     const issueLines = issues.map(
       (i: { number: number; title: string; url: string; state: string; repo: string; isPR: boolean }) =>
-        `${i.isPR ? "🔀" : "🐞"} <a href="${i.url}">${escapeHtml(i.repo)}#${i.number}</a> ${escapeHtml(i.title.slice(0, 45))} [${escapeHtml(i.state)}]`
+        `${i.isPR ? "🔀" : "🐞"} <a href="${safeHref(i.url)}">${escapeHtml(i.repo)}#${i.number}</a> ${escapeHtml(i.title.slice(0, 45))} [${escapeHtml(i.state)}]`
     );
     if (!repoLines.length && !issueLines.length) return `🔍 Nothing found for "${escapeHtml(q)}".`;
     return `🔍 <b>Results for "${escapeHtml(q)}"</b>\n\n${repoLines.length ? `Repositories:\n${repoLines.join("\n")}\n` : ""}${issueLines.length ? `\nIssues & PRs:\n${issueLines.join("\n")}` : ""}`;
@@ -375,7 +395,7 @@ export async function cmdFork(ctx: Context, args: string[]) {
   if (!full) return ctx.reply("Usage: /fork owner/name");
   await withProvider(ctx, "github", "repos.fork", async (conn) => {
     const f = await gh.forkRepo(conn, full);
-    return `🍴 Forked → <b>${escapeHtml(f.fullName ?? full)}</b>${f.url ? ` — <a href="${f.url}">view</a>` : ""}`;
+    return `🍴 Forked → <b>${escapeHtml(f.fullName ?? full)}</b>${f.url ? ` — <a href="${safeHref(f.url)}">view</a>` : ""}`;
   });
 }
 
@@ -390,7 +410,7 @@ export async function cmdCommits(ctx: Context, args: string[]) {
       commits
         .map(
           (c: { sha: string; message: string; author: string; date?: string; url: string }) =>
-            `<code>${escapeHtml(c.sha)}</code> <a href="${c.url}">${escapeHtml(c.message.slice(0, 55))}</a>\n   ${escapeHtml(c.author)} <i>${fmtAgo(c.date)}</i>`
+            `<code>${escapeHtml(c.sha)}</code> <a href="${safeHref(c.url)}">${escapeHtml(c.message.slice(0, 55))}</a>\n   ${escapeHtml(c.author)} <i>${fmtAgo(c.date)}</i>`
         )
         .join("\n") +
       `\n\n/commit-info ${escapeHtml(full)} <sha> for the diff summary.`
@@ -405,7 +425,7 @@ export async function cmdCommitInfo(ctx: Context, args: string[]) {
     const c = await gh.getCommit(conn, full, sha);
     return (
       `🧾 <b>Commit ${escapeHtml(c.sha)}</b>\n` +
-      `<a href="${c.url}">${escapeHtml(c.message.split("\n")[0].slice(0, 70))}</a>\n` +
+      `<a href="${safeHref(c.url)}">${escapeHtml(c.message.split("\n")[0].slice(0, 70))}</a>\n` +
       `${escapeHtml(c.author)} <i>${fmtAgo(c.date)}</i> · +${c.stats.additions} −${c.stats.deletions}\n\n` +
       c.files
         .map(
@@ -471,7 +491,7 @@ export function register(bot: Telegraf) {
   bot.action(/^repos:page:(\d+)$/, (ctx) => cmdRepos(ctx, [String(ctx.match?.[1] ?? "2")]));
   const createRepo = (ctx: Context) => cmdCreateRepo(ctx, argsOf(ctx));
   bot.command("create_repo", createRepo);
-  bot.command("create-repo", createRepo);
+  bot.command(["create-repo", "create_repo"], createRepo);
   bot.command("repo", (ctx) => cmdRepo(ctx, argsOf(ctx)));
   bot.command("file", (ctx) => cmdFile(ctx, argsOf(ctx)));
   bot.command("commit", (ctx) => cmdCommit(ctx, argsOf(ctx)));
@@ -491,9 +511,9 @@ export function register(bot: Telegraf) {
   bot.command("unstar", (ctx) => cmdUnstar(ctx, argsOf(ctx)));
   bot.command("fork", (ctx) => cmdFork(ctx, argsOf(ctx)));
   bot.command("commits", (ctx) => cmdCommits(ctx, argsOf(ctx)));
-  bot.command("commit-info", (ctx) => cmdCommitInfo(ctx, argsOf(ctx)));
-  bot.command("repo-edit", (ctx) => cmdRepoEdit(ctx, argsOf(ctx)));
-  bot.command("repo-delete", (ctx) => cmdRepoDelete(ctx, argsOf(ctx)));
+  bot.command(["commit-info", "commit_info"], (ctx) => cmdCommitInfo(ctx, argsOf(ctx)));
+  bot.command(["repo-edit", "repo_edit"], (ctx) => cmdRepoEdit(ctx, argsOf(ctx)));
+  bot.command(["repo-delete", "repo_delete"], (ctx) => cmdRepoDelete(ctx, argsOf(ctx)));
 }
 
 export { argsOf };
