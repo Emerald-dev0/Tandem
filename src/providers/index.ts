@@ -39,8 +39,9 @@ export const PROVIDER_LIST: ProviderDef[] = [
     displayName: "Vercel",
     icon: "▲",
     connectKind: "oauth",
-    tokenHelp: "Create a token at vercel.com → Account Settings → Tokens.",
-    scopesHint: "full account access (OAuth) or a token with project scope",
+    tokenHelp:
+      "Create a token at vercel.com → Account Settings → Tokens. Commands use your personal account until you pick a team with /vercel-team.",
+    scopesHint: "full account access (OAuth) or a token with project scope; team via /vercel-team",
   },
   {
     name: "cloudflare",
@@ -48,15 +49,16 @@ export const PROVIDER_LIST: ProviderDef[] = [
     icon: "☁️",
     connectKind: "oauth",
     tokenHelp:
-      "Create an API token at dash.cloudflare.com → Profile → API Tokens. Grant Zone:Read + DNS:Edit for your zones.",
-    scopesHint: "Zone:Read, DNS:Edit (OAuth grants these at login)",
+      "Create an API token at dash.cloudflare.com → Profile → API Tokens. Grant Zone:Read + DNS:Edit for your zones (add Zone:Cache Purge if you want /purge).",
+    scopesHint: "Zone:Read, DNS:Edit, Cache Purge for /purge",
   },
   {
     name: "render",
     displayName: "Render",
     icon: "🟣",
     connectKind: "key",
-    tokenHelp: "Create an API key at dashboard.render.com → Account Settings → API Keys.",
+    tokenHelp:
+      "Create an API key at dashboard.render.com → Account Settings → API Keys. Note: services Tandem creates use Render's paid starter plan.",
     scopesHint: "full access key",
   },
 ];
@@ -69,9 +71,17 @@ export function providerDef(name: string): ProviderDef | undefined {
 
 export interface ValidationResult {
   ok: boolean;
-  /** Who the token belongs to — e.g. "@octocat" or "you@example.com". */
+  /**
+   * Who the token belongs to — e.g. "@octocat" or "you@example.com".
+   * For Vercel the stored identity may later gain a "[team:<id>|personal]"
+   * suffix (per-user team scope, /vercel-team); validation returns it plain,
+   * so reconnecting resets the team choice.
+   */
   identity?: string;
   error?: string;
+  /** Non-blocking concern, e.g. missing OAuth scopes. Show on connect. */
+  warning?: string;
+  scopes?: unknown;
 }
 
 /**

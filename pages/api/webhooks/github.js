@@ -19,6 +19,7 @@ import {
   logActivity,
   getUser,
 } from "../../../dist/store.js";
+import { watchMatchesEvent, notificationMatches } from "../../../dist/commands/monitoring.js";
 
 function verify(rawBody, header, secret) {
   if (!secret || !header) return false;
@@ -73,13 +74,20 @@ function summarize(event, payload) {
 }
 
 async function notify(botToken, userId, text) {
-  if (!botToken) return;
-  await fetch(`https://api.telegram.org/bot${botToken}/sendMessage`, { // token in path is Telegram API shape; never log this URL
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ chat_id: userId, text, disable_web_page_preview: true }),
-    signal: AbortSignal.timeout(10000),
-  }).catch((err) => console.error("notify failed:", err.message));
+  if (!botToken) return false;
+  try {
+    const res = await fetch(`https://api.telegram.org/bot${botToken}/sendMessage`, { // token in path is Telegram API shape; never log this URL
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ chat_id: userId, text, disable_web_page_preview: true }),
+      signal: AbortSignal.timeout(10000),
+    });
+    const body = await res.json().catch(() => null);
+    return res.ok && body?.ok !== false;
+  } catch (err) {
+    console.error("notify failed:", err.message);
+    return false;
+  }
 }
 
 export const config = { maxDuration: 30 };
@@ -128,25 +136,29 @@ export default async function handler(req, res) {
   try {
     const { action, detail } = summarize(event, payload);
 
-    // Everyone watching this repo gets the activity entry.
+    // Everyone watching this repo gets the activity entry, when their
+    // watch event filter covers this event.
     const watchers = await listWatchesForRepo("github", repo);
+    const watchByUser = new Map();
     for (const { userId, watch } of watchers) {
-      const relevant =
-        watch.events.length === 0 ||
-        watch.events.includes(event) ||
-        watch.events.includes("*") ||
-        watch.events.includes(action.split(":")[0]);
-      if (!relevant) continue;
+      if (!watchByUser.has(userId)) watchByUser.set(userId, watch);
+      if (!watchMatchesEvent(watch.events, event)) continue;
       await logActivity(userId, "github", action, detail);
     }
 
-    // Alerts → Telegram notifications (watchers only, respecting settings).
+    // Alerts → Telegram notifications. BOTH the watch event filter and
+    // an alert rule must match (previously the alert path skipped the
+    // watch filter), and notifications must be on.
     const alertTargets = await listAlertsForEvent("github", event);
-    const notified = new Set();
-    for (const { userId } of alertTargets) {
-      if (notified.has(userId)) continue;
-      if (!watchers.some((w) => w.userId === userId)) continue; // alert without watch = no event source
-      notified.add(userId);
+    const alertsByUser = new Map();
+    for (const { userId, alert } of alertTargets) {
+      const list = alertsByUser.get(userId) ?? [];
+      list.push(alert.event);
+      alertsByUser.set(userId, list);
+    }
+    for (const [userId, alertEvents] of alertsByUser) {
+      const watch = watchByUser.get(userId);
+      if (!notificationMatches({ watchEvents: watch ? watch.events : null, alertEvents, event })) continue;
       const settings = await getSettings(userId);
       if (!settings.notificationsEnabled) continue;
       await notify(process.env.BOT_TOKEN, userId, `🔔 ${detail}`);

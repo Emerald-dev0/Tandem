@@ -4,10 +4,15 @@
  * A workflow is an ordered list of steps. Every step is one provider API
  * call (serverless-safe), reports progress, and fails loudly with the
  * step that broke. Runs are recorded as tasks for /tasks and /history.
+ *
+ * Mutating workflows (ship-it, site-launch) must be confirmed by the
+ * caller with the full plan (see workflowPlan) before runWorkflow is
+ * invoked; arg validation and provider preflight run before anything
+ * is created, and a partial failure lists what was created and left
+ * behind (there is no rollback).
  */
 
 import {
-  getConnection,
   saveTask,
   type Task,
   type TaskStep,
@@ -25,9 +30,17 @@ export interface WorkflowCtx {
   userId: number;
   args: string[];
   /** Connection (authType + decrypted secret) or null when not connected. */
-  conn(provider: string): Promise<{ authType: AuthType; token: string } | null>;
+  conn(provider: string): Promise<{ authType: AuthType; token: string; identity?: string } | null>;
   /** Free-form progress line for the live status message. */
   note(line: string): void;
+  /**
+   * Per-run scratch state (e.g. the repo created in step 1). Owned by
+   * this run only — concurrent runs never share it. runWorkflow
+   * initialises it when the caller did not.
+   */
+  state?: Record<string, string>;
+  /** Resources this run created, for the partial-failure orphan list. */
+  created?: string[];
 }
 
 export interface WorkflowStep {
@@ -43,6 +56,10 @@ export interface Workflow {
   icon: string;
   description: string;
   argsHint: string;
+  /** True when the workflow creates/changes real resources. */
+  mutating: boolean;
+  /** Providers that must be enabled AND connected before step 1. */
+  requires: string[];
   steps: WorkflowStep[];
 }
 
@@ -52,7 +69,158 @@ async function requireConn(ctx: WorkflowCtx, provider: string) {
   return c;
 }
 
-const createdRepoByUser = new Map<number, string>();
+function state(ctx: WorkflowCtx): Record<string, string> {
+  ctx.state ??= {};
+  return ctx.state;
+}
+
+function created(ctx: WorkflowCtx, resource: string): void {
+  ctx.created ??= [];
+  ctx.created.push(resource);
+}
+
+// ── Arg validation (pure, runs in preflight before anything is created) ──
+
+const NAME_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$/;
+
+export function isValidWorkflowName(name: string): boolean {
+  return NAME_RE.test(name) && !name.endsWith(".git") && !name.includes("..");
+}
+
+export function isValidDomain(domain: string): boolean {
+  const d = domain.trim().toLowerCase().replace(/\.$/, "");
+  if (!d || d.length > 253 || d.includes("://") || /[\s/:@?#[\]]/.test(d)) return false;
+  const labels = d.split(".");
+  if (labels.length < 2) return false;
+  if (!/^[a-z]{2,}$/.test(labels[labels.length - 1])) return false;
+  return labels.every((l) => /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/.test(l));
+}
+
+export interface WorkflowArgsResult {
+  ok: boolean;
+  errors: string[];
+  /** Normalised args (defaults filled, domain lowercased). */
+  args: string[];
+  usage: string;
+}
+
+/**
+ * Validate workflow args without touching any provider. Callers show
+ * `errors` + `usage` and create nothing when ok is false.
+ */
+export function validateWorkflowArgs(workflowId: string, rawArgs: string[]): WorkflowArgsResult {
+  const wf = findWorkflow(workflowId);
+  const usage = wf ? `/run ${wf.id}${wf.argsHint ? ` ${wf.argsHint}` : ""}` : "/run <workflow> [args…]";
+  const errors: string[] = [];
+  const args = rawArgs.map((a) => a.trim()).filter(Boolean);
+  if (!wf) return { ok: false, errors: [`unknown workflow "${workflowId}"`], args, usage };
+
+  if (wf.id === "ship-it") {
+    const [name, visibility, ...extra] = args;
+    if (!name) errors.push("a name is required");
+    else if (!isValidWorkflowName(name))
+      errors.push(`"${name}" is not a valid repo/project name (letters, digits, . _ -, starting alphanumeric)`);
+    if (visibility !== undefined && visibility !== "private" && visibility !== "public")
+      errors.push(`visibility must be "private" or "public", not "${visibility}"`);
+    if (extra.length) errors.push(`unexpected extra argument(s): ${extra.join(" ")}`);
+    return { ok: errors.length === 0, errors, args: name ? [name, visibility ?? "private"] : args, usage };
+  }
+
+  if (wf.id === "site-launch") {
+    const [name, domain, ...extra] = args;
+    if (!name) errors.push("a name is required");
+    else if (!isValidWorkflowName(name))
+      errors.push(`"${name}" is not a valid repo/project name (letters, digits, . _ -, starting alphanumeric)`);
+    if (!domain) errors.push("a domain is required (nothing is created without one)");
+    else if (!isValidDomain(domain))
+      errors.push(`"${domain}" is not a valid domain (expected e.g. example.com or www.example.com, no scheme/path)`);
+    if (extra.length) errors.push(`unexpected extra argument(s): ${extra.join(" ")}`);
+    return {
+      ok: errors.length === 0,
+      errors,
+      args: name && domain ? [name, domain.toLowerCase().replace(/\.$/, "")] : args,
+      usage,
+    };
+  }
+
+  // Read-only workflows take no args; reject stray ones instead of
+  // silently ignoring a mistyped workflow id or target.
+  if (args.length) errors.push(`${wf.id} takes no arguments (got: ${args.join(" ")})`);
+  return { ok: errors.length === 0, errors, args: [], usage };
+}
+
+/** Human-readable full plan shown in the confirmation gate. Pure. */
+export function workflowPlan(workflowId: string, rawArgs: string[]): string[] {
+  const { args } = validateWorkflowArgs(workflowId, rawArgs);
+  if (workflowId === "ship-it") {
+    const [name, visibility] = args;
+    return [
+      `1. Create GitHub repo "${name}" (${visibility ?? "private"}, auto-initialised)`,
+      `2. Create Vercel project "${name}" linked to that repo`,
+      `3. Deploy to Vercel production from main`,
+      `No rollback: if a later step fails, what was already created stays and is listed for you.`,
+    ];
+  }
+  if (workflowId === "site-launch") {
+    const [name, domain] = args;
+    const apex = (domain ?? "").split(".").length === 2;
+    return [
+      `1. Create private GitHub repo "${name}" (auto-initialised)`,
+      `2. Create Vercel project "${name}", attach domain ${domain}, deploy to production from main`,
+      apex
+        ? `3. Add Cloudflare DNS A record ${domain} → 76.76.21.21 (Vercel apex, DNS-only)`
+        : `3. Add Cloudflare DNS CNAME record ${domain} → cname.vercel-dns.com (DNS-only)`,
+      `4. Check public DNS resolution (propagation can take a few minutes)`,
+      `No rollback: if a later step fails, what was already created stays and is listed for you.`,
+    ];
+  }
+  const wf = findWorkflow(workflowId);
+  return wf ? wf.steps.map((s, i) => `${i + 1}. ${s.label}`) : [];
+}
+
+// ── Stuck tasks ─────────────────────────────────────────────────────
+
+/** A task still "running" this long after its last update is stuck. */
+export const STUCK_AFTER_MS = 15 * 60 * 1000;
+
+export function isTaskStuck(task: Task, now: number = Date.now()): boolean {
+  if (task.status !== "running") return false;
+  const updated = new Date(task.updatedAt).getTime();
+  return Number.isFinite(updated) && now - updated > STUCK_AFTER_MS;
+}
+
+/** Pure: copy of the task marked failed because it got stuck. */
+export function markStuckTask(task: Task, now: number = Date.now()): Task {
+  if (!isTaskStuck(task, now)) return task;
+  return {
+    ...task,
+    status: "failed",
+    updatedAt: new Date(now).toISOString(),
+    steps: task.steps.map((s) =>
+      s.status === "running"
+        ? { ...s, status: "failed" as const, detail: "stuck — no progress for over 15 minutes, marked failed" }
+        : s.status === "pending"
+          ? { ...s, status: "skipped" as const, detail: "never ran (task got stuck)" }
+          : s
+    ),
+  };
+}
+
+/**
+ * Reaper for list/read paths: persist stuck tasks as failed so /tasks
+ * and /history stop showing them as in-progress forever.
+ */
+export async function reapStuckTasks(userId: number, tasks: Task[], now: number = Date.now()): Promise<Task[]> {
+  const out: Task[] = [];
+  for (const task of tasks) {
+    const marked = markStuckTask(task, now);
+    if (marked !== task) await saveTask(userId, marked).catch(() => {});
+    out.push(marked);
+  }
+  return out;
+}
+
+// ── Workflow definitions ────────────────────────────────────────────
 
 export const WORKFLOWS: Workflow[] = [
   {
@@ -61,6 +229,8 @@ export const WORKFLOWS: Workflow[] = [
     icon: "🩺",
     description: "Check storage, vault, and every provider connection.",
     argsHint: "",
+    mutating: false,
+    requires: [],
     steps: [
       {
         label: "Storage",
@@ -90,10 +260,14 @@ export const WORKFLOWS: Workflow[] = [
               results.push(`${c.provider}: ?`);
               continue;
             }
-            const check: import("./providers/index.js").ValidationResult = await validateToken(c.provider, full.token).catch(
+            const check: import("./providers/index.js").ValidationResult = await validateToken(c.provider, full.token, {
+              allowAppInstall: full.authType === "app_install",
+            }).catch(
               (e: Error) => ({ ok: false, error: e.message })
             );
-            results.push(`${c.provider}: ${check.ok ? `ok (${check.identity ?? "verified"})` : `FAILED — ${check.error}`}`);
+            results.push(
+              `${c.provider}: ${check.ok ? `ok (${check.identity ?? "verified"})${check.warning ? ` — warning: ${check.warning}` : ""}` : `FAILED — ${check.error}`}`
+            );
           }
           return results.join("; ");
         },
@@ -106,20 +280,22 @@ export const WORKFLOWS: Workflow[] = [
     icon: "🚀",
     description: "Create a repo, connect it to Vercel, and deploy it.",
     argsHint: "<name> [private|public]",
+    mutating: true,
+    requires: ["github", "vercel"],
     steps: [
       {
         label: "Create GitHub repo",
         needs: ["github"],
         run: async (ctx) => {
           const [name, visibility] = ctx.args;
-          if (!name) throw new Error("usage: /run ship-it <name> [private|public]");
           const c = await requireConn(ctx, "github");
           const repo = await gh.createRepo(c as gh.GithubConn, name, {
             isPrivate: (visibility ?? "private") !== "public",
             autoInit: true,
             description: "Created by Tandem 🤖",
           });
-          createdRepoByUser.set(ctx.userId, repo.fullName);
+          state(ctx).repoFullName = repo.fullName;
+          created(ctx, `GitHub repo ${repo.fullName}`);
           return `repo ${repo.fullName} (${repo.private ? "private" : "public"})`;
         },
       },
@@ -129,8 +305,9 @@ export const WORKFLOWS: Workflow[] = [
         run: async (ctx) => {
           const [name] = ctx.args;
           const c = await requireConn(ctx, "vercel");
-          const repoFull = createdRepoByUser.get(ctx.userId) ?? name;
-          const p = await vc.createProject(c.token, name, repoFull);
+          const repoFull = state(ctx).repoFullName ?? name;
+          const p = await vc.createProject(c.token, name, repoFull, vc.vercelScopeFromIdentity(c.identity));
+          created(ctx, `Vercel project ${p.name}`);
           return `project ${p.name} linked to ${repoFull}`;
         },
       },
@@ -140,7 +317,8 @@ export const WORKFLOWS: Workflow[] = [
         run: async (ctx) => {
           const [name] = ctx.args;
           const c = await requireConn(ctx, "vercel");
-          const d = await vc.deploy(c.token, name);
+          const d = await vc.deploy(c.token, name, "main", vc.vercelScopeFromIdentity(c.identity));
+          created(ctx, `Vercel deployment ${d.id}`);
           return `deployment ${d.id} → https://${d.url} (${d.state})`;
         },
       },
@@ -150,30 +328,36 @@ export const WORKFLOWS: Workflow[] = [
     id: "site-launch",
     name: "Site launch",
     icon: "🌍",
-    description: "Repo → Vercel deploy → point DNS at it.",
+    description: "Repo → Vercel deploy → point DNS at it. Needs Cloudflare enabled and connected.",
     argsHint: "<name> <domain>",
+    mutating: true,
+    requires: ["github", "vercel", "cloudflare"],
     steps: [
       {
         label: "Create GitHub repo",
         needs: ["github"],
         run: async (ctx) => {
           const [name] = ctx.args;
-          if (!name) throw new Error("usage: /run site-launch <name> <domain>");
           const c = await requireConn(ctx, "github");
           const repo = await gh.createRepo(c as gh.GithubConn, name, { isPrivate: true, autoInit: true });
-          createdRepoByUser.set(ctx.userId, repo.fullName);
+          state(ctx).repoFullName = repo.fullName;
+          created(ctx, `GitHub repo ${repo.fullName}`);
           return `repo ${repo.fullName}`;
         },
       },
       {
-        label: "Create Vercel project + deploy",
+        label: "Create Vercel project, attach domain + deploy",
         needs: ["vercel"],
         run: async (ctx) => {
-          const [name] = ctx.args;
+          const [name, domain] = ctx.args;
           const c = await requireConn(ctx, "vercel");
-          await vc.createProject(c.token, name, createdRepoByUser.get(ctx.userId) ?? name);
-          const d = await vc.deploy(c.token, name);
-          return `deploying → https://${d.url}`;
+          const p = await vc.createProject(c.token, name, state(ctx).repoFullName ?? name, vc.vercelScopeFromIdentity(c.identity));
+          created(ctx, `Vercel project ${p.name}`);
+          await vc.addDomain(c.token, name, domain, vc.vercelScopeFromIdentity(c.identity));
+          created(ctx, `Vercel domain ${domain} on project ${name}`);
+          const d = await vc.deploy(c.token, name, "main", vc.vercelScopeFromIdentity(c.identity));
+          created(ctx, `Vercel deployment ${d.id}`);
+          return `deploying → https://${d.url} (domain ${domain} attached)`;
         },
       },
       {
@@ -181,25 +365,27 @@ export const WORKFLOWS: Workflow[] = [
         needs: ["cloudflare"],
         run: async (ctx) => {
           const [, domain] = ctx.args;
-          if (!domain) throw new Error("usage: /run site-launch <name> <domain>");
           const c = await requireConn(ctx, "cloudflare");
-          const record = await cf.addDns(
-            c.token,
-            domain,
-            "CNAME",
-            domain,
-            "cname.vercel-dns.com",
-            true
-          );
-          return `DNS ${record.type} ${record.name} → ${record.content} (proxied)`;
+          // Zone is the registrable domain; naive last-two-labels
+          // derivation (multi-part suffixes like co.uk need the zone
+          // named explicitly and will fail loudly here, pre-creation
+          // of the record but after repo/project — see orphan list).
+          const labels = domain.split(".");
+          const zone = labels.slice(-2).join(".");
+          const apex = labels.length === 2;
+          const record = apex
+            ? await cf.addDns(c.token, zone, "A", domain, "76.76.21.21", false)
+            : await cf.addDns(c.token, zone, "CNAME", domain, "cname.vercel-dns.com", false);
+          created(ctx, `Cloudflare DNS ${record.type} ${record.name} → ${record.content}`);
+          return `DNS ${record.type} ${record.name} → ${record.content} (DNS-only)`;
         },
       },
       {
         label: "Verify DNS",
         run: async (ctx) => {
           const [, domain] = ctx.args;
-          if (!domain) return "no domain given";
-          const check = await cf.dnsCheck(domain, "CNAME").catch(() => cf.dnsCheck(domain, "A"));
+          const apex = domain.split(".").length === 2;
+          const check = await cf.dnsCheck(domain, apex ? "A" : "CNAME").catch(() => cf.dnsCheck(domain, "A"));
           return check.answers.length
             ? `${domain} resolves to ${check.answers[0]}`
             : `${domain} not resolving yet (DNS can take a few minutes)`;
@@ -213,6 +399,8 @@ export const WORKFLOWS: Workflow[] = [
     icon: "☀️",
     description: "Status, connections, and the last 24h of activity.",
     argsHint: "",
+    mutating: false,
+    requires: [],
     steps: [
       {
         label: "System status",
@@ -226,12 +414,17 @@ export const WORKFLOWS: Workflow[] = [
         label: "Recent activity",
         run: async (ctx) => {
           const { listActivity } = await import("./store.js");
-          const rows = (await listActivity(ctx.userId, 6)).filter(
-            (a) => Date.now() - new Date(a.createdAt).getTime() < 24 * 3600 * 1000
-          );
-          return rows.length
-            ? rows.map((a) => `${a.action}${a.detail ? ` — ${a.detail.slice(0, 50)}` : ""}`).join(" | ")
-            : "nothing in the last 24h";
+          // Fetch well past the display count, then filter to 24h —
+          // fetching only 6 first undercounted busy days.
+          const fetched = await listActivity(ctx.userId, 200);
+          const rows = fetched.filter((a) => Date.now() - new Date(a.createdAt).getTime() < 24 * 3600 * 1000);
+          const capped = fetched.length >= 200 && rows.length >= 200;
+          if (!rows.length) return "nothing in the last 24h";
+          const shown = rows
+            .slice(0, 6)
+            .map((a) => `${a.action}${a.detail ? ` — ${a.detail.slice(0, 50)}` : ""}`)
+            .join(" | ");
+          return `${capped ? "at least " : ""}${rows.length} event(s) in the last 24h: ${shown}`;
         },
       },
       {
@@ -247,27 +440,63 @@ export const WORKFLOWS: Workflow[] = [
   },
 ];
 
+const WORKFLOW_ALIASES: Record<string, string> = {
+  "health-check": "diagnose",
+  healthcheck: "diagnose",
+  health: "diagnose",
+  "morning-brief": "morning",
+  brief: "morning",
+  shipit: "ship-it",
+  "site-launch": "site-launch",
+  sitelaunch: "site-launch",
+  launch: "site-launch",
+};
+
 export function findWorkflow(idOrName: string): Workflow | undefined {
-  const q = idOrName.toLowerCase();
-  return WORKFLOWS.find((w) => w.id === q || w.name.toLowerCase() === q);
+  const q = idOrName.toLowerCase().trim().replace(/[\s_]+/g, "-");
+  const id = WORKFLOW_ALIASES[q] ?? q;
+  return WORKFLOWS.find((w) => w.id === id || w.name.toLowerCase().replace(/\s+/g, "-") === q);
 }
 
 function shortId(): string {
   return randomHex(8);
 }
 
+function orphanNote(ctx: WorkflowCtx): string {
+  const made = ctx.created ?? [];
+  return made.length
+    ? ` Created before this point and NOT rolled back: ${made.join("; ")}. Delete them manually if you don't want them.`
+    : " Nothing was created.";
+}
+
 /**
  * Run a workflow. Returns the finished task. `onProgress` fires after each
  * step so the caller can edit a live status message.
+ *
+ * Callers must confirm mutating workflows first (full plan); pass
+ * skipRateLimit when the confirmation already consumed the destructive
+ * bucket. Read-only workflows use the provider-calls bucket, never the
+ * destructive one.
  */
 export async function runWorkflow(
   wf: Workflow,
   ctx: WorkflowCtx,
-  onProgress?: (task: Task) => void | Promise<void>
+  onProgress?: (task: Task) => void | Promise<void>,
+  opts: { skipRateLimit?: boolean } = {}
 ): Promise<Task> {
-  // A workflow is one logical action — count it against the destructive-ish bucket.
-  const limit = checkLimit(ctx.userId, "destructive");
-  if (!limit.ok) throw new Error(`Slow down a little — try again in ${limit.retryAfterSec}s.`);
+  // Arg validation in preflight, before rate limits, tasks or resources.
+  const check = validateWorkflowArgs(wf.id, ctx.args);
+  if (!check.ok) {
+    throw new Error(`Invalid arguments: ${check.errors.join("; ")}. Usage: ${check.usage}. Nothing was created.`);
+  }
+  ctx.args = check.args;
+  ctx.state = {};
+  ctx.created = [];
+
+  if (!opts.skipRateLimit) {
+    const limit = checkLimit(ctx.userId, wf.mutating ? "destructive" : "providerCalls");
+    if (!limit.ok) throw new Error(`Slow down a little — try again in ${limit.retryAfterSec}s.`);
+  }
 
   const task: Task = {
     id: shortId(),
@@ -283,11 +512,9 @@ export async function runWorkflow(
 
   // Preflight mutating workflows: if any required provider is missing or
   // held back, do not create half the resources and call it complete.
-  const mutating = wf.id === "ship-it" || wf.id === "site-launch";
-  if (mutating) {
-    const needed = [...new Set(wf.steps.flatMap((st) => st.needs ?? []))];
+  if (wf.mutating) {
     const missing: string[] = [];
-    for (const provider of needed) {
+    for (const provider of wf.requires) {
       if (!providerEnabled(provider) || !(await ctx.conn(provider))) missing.push(provider);
     }
     if (missing.length) {
@@ -324,6 +551,7 @@ export async function runWorkflow(
     }
 
     record.status = "running";
+    task.updatedAt = new Date().toISOString();
     await onProgress?.(task);
     try {
       ctx.note(`${step.label}…`);
@@ -331,7 +559,14 @@ export async function runWorkflow(
       record.status = "done";
     } catch (err) {
       record.status = "failed";
-      record.detail = (err as Error).message;
+      record.detail = `${(err as Error).message}${wf.mutating ? orphanNote(ctx) : ""}`;
+      // Later steps never ran; say so instead of leaving them pending.
+      for (let j = i + 1; j < task.steps.length; j++) {
+        if (task.steps[j].status === "pending") {
+          task.steps[j].status = "skipped";
+          task.steps[j].detail = "not run (earlier step failed)";
+        }
+      }
       task.status = "failed";
       task.updatedAt = new Date().toISOString();
       await saveTask(ctx.userId, task);
@@ -344,14 +579,19 @@ export async function runWorkflow(
   }
 
   task.status = skippedAny ? "partial" : "done";
+  if (skippedAny && wf.mutating && (ctx.created?.length ?? 0) > 0) {
+    const last = [...task.steps].reverse().find((s) => s.status === "skipped");
+    if (last) last.detail = `${last.detail ?? ""}${orphanNote(ctx)}`;
+  }
   task.updatedAt = new Date().toISOString();
   await saveTask(ctx.userId, task);
   await onProgress?.(task);
   return task;
 }
 
-export function renderTask(task: Task): string {
-  const icon = { pending: "⚪", running: "🔄", done: "✅", failed: "❌", skipped: "⏭" } as const;
+export function renderTask(task: Task, now: number = Date.now()): string {
+  const stuck = isTaskStuck(task, now);
+  const icon = { pending: "⚪", running: stuck ? "⚠️" : "🔄", done: "✅", failed: "❌", skipped: "⏭" } as const;
   const head =
     task.status === "done"
       ? "✅ Workflow complete"
@@ -359,7 +599,9 @@ export function renderTask(task: Task): string {
         ? "⚠️ Workflow partially complete (some steps skipped)"
         : task.status === "failed"
           ? "❌ Workflow failed"
-          : "🔄 Running workflow";
+          : stuck
+            ? "⚠️ Workflow stuck (no progress for over 15 minutes — it will be marked failed; check /tasks)"
+            : "🔄 Running workflow";
   const lines = [`${head} — <b>${escapeHtml(task.workflow)}</b>`, ""];
   for (const s of task.steps) {
     lines.push(`${icon[s.status]} ${escapeHtml(s.label)}${s.detail ? ` — ${escapeHtml(s.detail)}` : ""}`);

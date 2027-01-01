@@ -6,8 +6,14 @@
  *  - pat:         a PAT/OAuth token string
  *  - oauth:       same as pat (issued via the OAuth login flow)
  *  - app_install: JSON {installationId, userToken?} — the GitHub App
- *                 "install Tandem on your account" flow. Repo calls mint
- *                 short-lived installation tokens (RS256 JWT) on demand.
+ *                 "install Tandem on your account" flow. Repo-scoped calls
+ *                 mint short-lived installation tokens (RS256 JWT) on
+ *                 demand; user-context calls (/user, /user/repos,
+ *                 star/unstar/fork, search) use the stored userToken,
+ *                 because an installation token is not the user. Without a
+ *                 userToken those commands fail honestly (reconnect with
+ *                 user authorization, or OAuth/PAT) instead of silently
+ *                 calling the API as the installation.
  */
 
 import { createSign } from "node:crypto";
@@ -68,44 +74,179 @@ async function mintInstallationTokenUncached(installationId: number): Promise<st
   return token;
 }
 
-/** Resolve the bearer token to use for API calls. */
-export async function githubAccessToken(conn: GithubConn): Promise<string> {
-  if (conn.authType !== "app_install") return conn.token;
+/** Which identity an endpoint acts as. "user" endpoints need a user token. */
+export type GithubTokenContext = "user" | "repo";
+
+export type GithubTokenSource =
+  | { kind: "bearer"; token: string }
+  | { kind: "installation"; installationId: number }
+  | { kind: "missing-user-token"; installationId: number }
+  | { kind: "malformed"; error: string };
+
+/**
+ * Pure token-selection decision (unit-tested): PAT/OAuth tokens act as the
+ * user everywhere; an app_install connection acts as the installation for
+ * repo-scoped calls and as the stored user token for user-context calls.
+ */
+export function selectGithubTokenSource(conn: GithubConn, context: GithubTokenContext): GithubTokenSource {
+  if (conn.authType !== "app_install") return { kind: "bearer", token: conn.token };
   let parsed: { installationId?: number | string; userToken?: string };
   try {
     parsed = JSON.parse(conn.token);
   } catch {
-    throw new ProviderError("Stored GitHub App connection is malformed — reconnect with /connect github.");
+    return { kind: "malformed", error: "Stored GitHub App connection is malformed — reconnect with /connect github." };
   }
   const installationId = Number(parsed.installationId);
-  if (!Number.isFinite(installationId))
-    throw new ProviderError("GitHub App installation id missing — reconnect with /connect github.");
-  return mintInstallationToken(installationId);
+  if (!Number.isInteger(installationId) || installationId <= 0)
+    return { kind: "malformed", error: "GitHub App installation id missing — reconnect with /connect github." };
+  if (context === "user") {
+    return parsed.userToken
+      ? { kind: "bearer", token: parsed.userToken }
+      : { kind: "missing-user-token", installationId };
+  }
+  return { kind: "installation", installationId };
+}
+
+/** Resolve the bearer token to use for API calls in the given context. */
+export async function githubAccessToken(conn: GithubConn, context: GithubTokenContext = "repo"): Promise<string> {
+  const source = selectGithubTokenSource(conn, context);
+  switch (source.kind) {
+    case "bearer":
+      return source.token;
+    case "installation":
+      return mintInstallationToken(source.installationId);
+    case "missing-user-token":
+      throw new ProviderError(
+        "This command acts as your GitHub user, but your GitHub App connection has no user authorization token, so Tandem can't run it as you.",
+        undefined,
+        "Reconnect with /connect github and approve user authorization during installation, or connect with GitHub OAuth / a PAT instead. Repo-scoped commands still work through the installation."
+      );
+    case "malformed":
+      throw new ProviderError(source.error);
+  }
+}
+
+// ── Scope probe ─────────────────────────────────────────────────────
+
+export const GITHUB_REQUIRED_SCOPES = ["repo", "workflow"] as const;
+
+export interface GithubScopeProbe {
+  /** False when GitHub doesn't report scopes (fine-grained PAT, App tokens). */
+  known: boolean;
+  scopes: string[];
+  /** Required scopes known to be absent; empty when unknown. */
+  missing: string[];
+  required: string[];
+  note: string;
+}
+
+/** Pure evaluation of an X-OAuth-Scopes header value (unit-tested). */
+export function evaluateGithubScopes(header: string | null | undefined): GithubScopeProbe {
+  const required = [...GITHUB_REQUIRED_SCOPES];
+  const scopes = String(header ?? "")
+    .split(/[\s,]+/)
+    .map((x) => x.trim())
+    .filter(Boolean);
+  if (!scopes.length) {
+    return {
+      known: false,
+      scopes: [],
+      missing: [],
+      required,
+      note:
+        "GitHub didn't report OAuth scopes for this token (fine-grained PATs and GitHub App tokens don't expose them), " +
+        "so Tandem can't verify scope coverage up front — a command that needs a missing permission will fail when you run it.",
+    };
+  }
+  const missing = required.filter((r) => !scopes.includes(r));
+  return {
+    known: true,
+    scopes,
+    missing,
+    required,
+    note: missing.length
+      ? `This token is missing the ${missing.join(" + ")} scope(s) Tandem needs — ` +
+        `${missing.includes("repo") ? "private-repo commands" : "workflow dispatch"} will fail until you reconnect with a token that has them.`
+      : "Token reports the repo + workflow scopes Tandem needs.",
+  };
+}
+
+/**
+ * Probe a user token's scopes via the X-OAuth-Scopes response header
+ * (GET /rate_limit doesn't count against the limit). Never throws:
+ * an unprobeable token reports known:false with honest copy.
+ */
+export async function probeGithubScopes(token: string): Promise<GithubScopeProbe> {
+  try {
+    const res = await pfetch(`${API}/rate_limit`, token, {
+      raw: true,
+      headers: { Accept: "application/vnd.github+json" },
+    });
+    const header = typeof res.headers?.get === "function" ? res.headers.get("x-oauth-scopes") : null;
+    await res.text?.().catch(() => "");
+    return evaluateGithubScopes(header);
+  } catch {
+    return evaluateGithubScopes(null);
+  }
 }
 
 // ── Validation / identity ───────────────────────────────────────────
 
+export type GithubValidationResult = ValidationResult & {
+  /** Non-fatal connect-time warning (missing/unknown scopes, no user token). */
+  warning?: string;
+  scopes?: GithubScopeProbe;
+};
+
 export async function validateGithub(
   token: string,
   opts: { allowAppInstall?: boolean } = {}
-): Promise<ValidationResult> {
+): Promise<GithubValidationResult> {
   // A pasted JSON blob must never trigger installation-token minting:
   // only the OAuth callback path may validate an app_install blob.
-  let bearer = token;
   if (token.startsWith("{")) {
     if (!opts.allowAppInstall)
       return { ok: false, error: "Paste the token itself, not JSON. Use /connect github for the GitHub App flow." };
-    try {
-      bearer = await githubAccessToken({ authType: "app_install", token });
-    } catch (err) {
-      return { ok: false, error: (err as Error).message };
+    const conn: GithubConn = { authType: "app_install", token };
+    const userSource = selectGithubTokenSource(conn, "user");
+    if (userSource.kind === "malformed") return { ok: false, error: userSource.error };
+    if (userSource.kind === "missing-user-token") {
+      // No user token: /user can't identify anyone. Verify the installation
+      // itself works, and warn that user-context commands need a reconnect.
+      try {
+        const installToken = await githubAccessToken(conn, "repo");
+        await pfetch(`${API}/installation/repositories?per_page=1`, installToken, {
+          headers: { Accept: "application/vnd.github+json" },
+        });
+        return {
+          ok: true,
+          warning:
+            "Connected via a GitHub App installation without user authorization: repo-scoped commands work, " +
+            "but /repos, /create_repo, /star, /unstar and /search need you to reconnect with user authorization (or OAuth / a PAT).",
+        };
+      } catch (err) {
+        return { ok: false, error: (err as Error).message };
+      }
     }
+    return validateUserToken((userSource as { token: string }).token);
   }
+  return validateUserToken(token);
+}
+
+async function validateUserToken(bearer: string): Promise<GithubValidationResult> {
   try {
     const user = await pfetch(`${API}/user`, bearer, {
       headers: { Accept: "application/vnd.github+json" },
     });
-    return { ok: true, identity: `@${user.login}` };
+    const scopes = await probeGithubScopes(bearer);
+    return {
+      ok: true,
+      identity: `@${user.login}`,
+      scopes,
+      // Warn (don't block) on known-missing or unverifiable scopes: some
+      // commands still work, and the copy says exactly what will fail.
+      warning: scopes.known && !scopes.missing.length ? undefined : scopes.note,
+    };
   } catch (err) {
     if (err instanceof ProviderError && err.status === 401)
       return { ok: false, error: "GitHub rejected that token (401). Check it's valid and not expired." };
@@ -137,7 +278,7 @@ export async function listRepos(
   page = 1,
   perPage = 20
 ): Promise<{ repos: RepoSummary[]; hasNextPage: boolean }> {
-  const token = await githubAccessToken(conn);
+  const token = await githubAccessToken(conn, "user");
   const res = await gh(
     token,
     `${API}/user/repos?sort=pushed&direction=desc&per_page=${perPage}&page=${Math.max(1, page)}&affiliation=owner,collaborator,organization_member`,
@@ -168,7 +309,7 @@ export async function createRepo(
   name: string,
   opts: { description?: string; isPrivate?: boolean; autoInit?: boolean } = {}
 ): Promise<RepoSummary> {
-  const token = await githubAccessToken(conn);
+  const token = await githubAccessToken(conn, "user");
   const r = await gh(token, `${API}/user/repos`, {
     method: "POST",
     body: {
@@ -217,10 +358,16 @@ export async function getFile(conn: GithubConn, full: string, path: string, ref?
   const token = await githubAccessToken(conn);
   const q = ref ? `?ref=${encodeURIComponent(ref)}` : "";
   const f = await gh(token, `${API}/repos/${repo.owner}/${repo.repo}/contents/${safeFilePath(path)}${q}`);
+  if (Array.isArray(f) || (f.type && f.type !== "file"))
+    throw new ProviderError(`"${path}" is a directory, not a file — name a file inside it.`);
+  const binary = f.encoding !== "base64" && Number(f.size ?? 0) > 0 && !f.content;
   const text = f.encoding === "base64"
     ? Buffer.from(String(f.content).replace(/\n/g, ""), "base64").toString("utf8")
     : String(f.content ?? "");
-  return { name: f.name, path: f.path, size: f.size, sha: f.sha, text: text.slice(0, 3500) };
+  return {
+    name: f.name, path: f.path, size: f.size, sha: f.sha,
+    text: text.slice(0, 3500), truncated: text.length > 3500, binary,
+  };
 }
 
 export async function commitFile(
@@ -235,34 +382,63 @@ export async function commitFile(
   if (!repo) throw new ProviderError(`"${full}" isn't in owner/name form.`);
   const token = await githubAccessToken(conn);
   const url = `${API}/repos/${repo.owner}/${repo.repo}/contents/${safeFilePath(path)}`;
+  // GitHub requires the current blob sha to update an existing file;
+  // without it every edit of an existing file 422s. Fetch it first
+  // (404 = create), unless the caller already supplied one.
+  let sha = opts.sha;
+  if (!sha) {
+    const q = opts.branch ? `?ref=${encodeURIComponent(opts.branch)}` : "";
+    const res = await gh(token, `${url}${q}`, { raw: true });
+    if (res.ok) {
+      const existing = await res.json().catch(() => null);
+      if (Array.isArray(existing) || (existing?.type && existing.type !== "file"))
+        throw new ProviderError(`"${path}" is a directory, not a file — name a file inside it.`);
+      sha = existing?.sha;
+    } else {
+      const errData = await res.json().catch(() => ({}));
+      if (res.status !== 404) throw mapError(res.status, errData, url);
+    }
+  }
   const body: Record<string, unknown> = {
     message,
     content: Buffer.from(content, "utf8").toString("base64"),
   };
   if (opts.branch) body.branch = opts.branch;
-  if (opts.sha) body.sha = opts.sha;
+  if (sha) body.sha = sha;
   const r = await gh(token, url, { method: "PUT", body });
-  return { commitSha: r.commit?.sha, htmlUrl: r.commit?.html_url, contentPath: r.content?.path };
+  return { commitSha: r.commit?.sha, htmlUrl: r.commit?.html_url, contentPath: r.content?.path, created: !sha };
 }
 
 export async function listBranches(conn: GithubConn, full: string) {
   const repo = parseRepo(full);
   if (!repo) throw new ProviderError(`"${full}" isn't in owner/name form.`);
   const token = await githubAccessToken(conn);
-  const rows = await gh(token, `${API}/repos/${repo.owner}/${repo.repo}/branches?per_page=20`);
-  return (rows as any[]).map((b) => ({ name: b.name, protected: b.protected }));
+  const rows = (await gh(token, `${API}/repos/${repo.owner}/${repo.repo}/branches?per_page=100`)) as any[];
+  return {
+    branches: rows.slice(0, 20).map((b) => ({ name: b.name, protected: b.protected })),
+    // Exact total when the page wasn't full; null = at least `fetched`.
+    total: rows.length < 100 ? rows.length : null,
+    fetched: rows.length,
+  };
 }
 
-export async function createBranch(conn: GithubConn, full: string, name: string, fromBranch = "main") {
+export async function createBranch(conn: GithubConn, full: string, name: string, fromBranch?: string) {
   const repo = parseRepo(full);
   if (!repo) throw new ProviderError(`"${full}" isn't in owner/name form.`);
   const token = await githubAccessToken(conn);
-  const base = await gh(token, `${API}/repos/${repo.owner}/${repo.repo}/git/ref/heads/${encodeURIComponent(fromBranch)}`);
+  let from = fromBranch;
+  if (!from) {
+    const r = await gh(token, `${API}/repos/${repo.owner}/${repo.repo}`);
+    from = (r.default_branch as string | undefined) ?? "main";
+  }
+  // Encode per segment so slashed branch names (feature/x) still resolve.
+  const refPath = from.split("/").map(encodeURIComponent).join("/");
+  const base = await gh(token, `${API}/repos/${repo.owner}/${repo.repo}/git/ref/heads/${refPath}`);
   await gh(token, `${API}/repos/${repo.owner}/${repo.repo}/git/refs`, {
     method: "POST",
     body: { ref: `refs/heads/${name}`, sha: base.object.sha },
   });
-  return { name, from: fromBranch };
+  return { name, from };
 }
 
 export async function listPRs(conn: GithubConn, full: string, state: "open" | "closed" | "all" = "open") {
@@ -308,10 +484,32 @@ export async function listIssues(conn: GithubConn, full: string, state: "open" |
   const repo = parseRepo(full);
   if (!repo) throw new ProviderError(`"${full}" isn't in owner/name form.`);
   const token = await githubAccessToken(conn);
-  const rows = await gh(token, `${API}/repos/${repo.owner}/${repo.repo}/issues?state=${state}&per_page=10`);
-  return (rows as any[])
-    .filter((i) => !i.pull_request)
-    .map((i) => ({ number: i.number, title: i.title, url: i.html_url, state: i.state, labels: (i.labels ?? []).map((l: any) => l.name) }));
+  // The issues endpoint interleaves PRs; filtering after a 10-cap could
+  // show zero issues while issues exist. Page through (100/page, max 5
+  // pages) collecting real issues until the display cap is filled.
+  const wanted = 10;
+  const collected: any[] = [];
+  let checked = 0;
+  let exhausted = false;
+  for (let page = 1; page <= 5; page++) {
+    const rows = (await gh(
+      token,
+      `${API}/repos/${repo.owner}/${repo.repo}/issues?state=${state}&per_page=100&page=${page}`
+    )) as any[];
+    checked += rows.length;
+    collected.push(...rows.filter((i) => !i.pull_request));
+    if (rows.length < 100) { exhausted = true; break; }
+    if (collected.length >= wanted) break;
+  }
+  return {
+    issues: collected.slice(0, wanted).map((i) => ({
+      number: i.number, title: i.title, url: i.html_url, state: i.state,
+      labels: (i.labels ?? []).map((l: any) => l.name),
+    })),
+    // Exact issue total when every page was read; null = more may exist.
+    total: exhausted ? collected.length : null,
+    checked,
+  };
 }
 
 export async function createIssue(conn: GithubConn, full: string, title: string, body?: string, labels?: string[]) {
@@ -366,8 +564,8 @@ export async function listWorkflows(conn: GithubConn, full: string) {
   const repo = parseRepo(full);
   if (!repo) throw new ProviderError(`"${full}" isn't in owner/name form.`);
   const token = await githubAccessToken(conn);
-  const data = await gh(token, `${API}/repos/${repo.owner}/${repo.repo}/actions/workflows?per_page=20`);
-  return (data.workflows ?? []).map((w: any) => ({ id: w.id, name: w.name, state: w.state, path: w.path }));
+  const data = await gh(token, `${API}/repos/${repo.owner}/${repo.repo}/actions/workflows?per_page=100`);
+  return (data.workflows ?? []).map((w: any) => ({ id: w.id, name: w.name, state: w.state, path: w.path })) as WorkflowSummary[];
 }
 
 export async function listRuns(conn: GithubConn, full: string) {
@@ -386,24 +584,103 @@ export async function listRuns(conn: GithubConn, full: string) {
   }));
 }
 
+export interface WorkflowSummary {
+  id: number;
+  name: string;
+  state: string;
+  path: string;
+}
+
+/**
+ * If `input` is already a dispatchable ref (numeric id or workflow
+ * filename), return it; a human workflow *name* returns null and must be
+ * resolved against the workflow list first. Pure, unit-tested.
+ */
+export function workflowDispatchRef(input: string): string | null {
+  const t = String(input ?? "").trim();
+  if (/^\d+$/.test(t)) return t;
+  const base = t.split("/").pop() ?? "";
+  if (/\.ya?ml$/i.test(base)) return base;
+  return null;
+}
+
+export type WorkflowResolution =
+  | { status: "ok"; workflow: WorkflowSummary }
+  | { status: "not-found" }
+  | { status: "ambiguous"; matches: WorkflowSummary[] };
+
+/** Resolve a workflow name (or id/filename) against a list. Pure. */
+export function resolveWorkflowRef(workflows: WorkflowSummary[], input: string): WorkflowResolution {
+  const t = String(input ?? "").trim();
+  const lower = t.toLowerCase();
+  const base = (t.split("/").pop() ?? "").toLowerCase();
+  const matches = workflows.filter(
+    (w) =>
+      String(w.id) === t ||
+      w.name.toLowerCase() === lower ||
+      w.path.toLowerCase() === lower ||
+      (w.path.split("/").pop() ?? "").toLowerCase() === base
+  );
+  if (!matches.length) return { status: "not-found" };
+  if (matches.length > 1) return { status: "ambiguous", matches };
+  return { status: "ok", workflow: matches[0] };
+}
+
+/**
+ * Resolve user input to a dispatch ref + display label, listing workflows
+ * when a name was given. Throws an honest, actionable error otherwise.
+ */
+export async function resolveWorkflow(
+  conn: GithubConn,
+  full: string,
+  input: string
+): Promise<{ dispatchRef: string; label: string }> {
+  const direct = workflowDispatchRef(input);
+  if (direct) return { dispatchRef: direct, label: direct };
+  const workflows = await listWorkflows(conn, full);
+  const resolved = resolveWorkflowRef(workflows, input);
+  if (resolved.status === "ok")
+    return { dispatchRef: String(resolved.workflow.id), label: resolved.workflow.name };
+  if (resolved.status === "ambiguous")
+    throw new ProviderError(
+      `"${input}" matches ${resolved.matches.length} workflows (${resolved.matches.map((w) => w.path).join(", ")}). Use the filename or id from /workflow ${full}.`
+    );
+  throw new ProviderError(
+    `No workflow named "${input}" in ${full}.` +
+      (workflows.length
+        ? ` Available: ${workflows.slice(0, 10).map((w) => w.name).join(", ")}${workflows.length > 10 ? ", …" : ""}.`
+        : " This repo has no workflows.")
+  );
+}
+
 export async function triggerWorkflow(conn: GithubConn, full: string, workflow: string, ref: string, inputs?: Record<string, string>) {
   const repo = parseRepo(full);
   if (!repo) throw new ProviderError(`"${full}" isn't in owner/name form.`);
   const token = await githubAccessToken(conn);
+  // Accept a workflow name, filename, or id: dispatch needs id/filename.
+  const { dispatchRef, label } = await resolveWorkflow(conn, full, workflow);
   await gh(
     token,
-    `${API}/repos/${repo.owner}/${repo.repo}/actions/workflows/${encodeURIComponent(workflow)}/dispatches`,
+    `${API}/repos/${repo.owner}/${repo.repo}/actions/workflows/${encodeURIComponent(dispatchRef)}/dispatches`,
     { method: "POST", body: { ref, inputs } }
   );
-  return { workflow, ref, dispatched: true };
+  return { workflow: label, ref, dispatched: true };
 }
 
 export async function listCollaborators(conn: GithubConn, full: string) {
   const repo = parseRepo(full);
   if (!repo) throw new ProviderError(`"${full}" isn't in owner/name form.`);
   const token = await githubAccessToken(conn);
-  const rows = await gh(token, `${API}/repos/${repo.owner}/${repo.repo}/collaborators?per_page=20`);
-  return (rows as any[]).map((c) => ({ login: c.login, role: c.role_name ?? (c.permissions?.admin ? "admin" : "push"), url: c.html_url }));
+  const rows = (await gh(token, `${API}/repos/${repo.owner}/${repo.repo}/collaborators?per_page=100`)) as any[];
+  return {
+    collaborators: rows.slice(0, 20).map((c) => ({
+      login: c.login,
+      role: c.role_name ?? (c.permissions?.admin ? "admin" : "push"),
+      url: c.html_url,
+    })),
+    total: rows.length < 100 ? rows.length : null,
+    fetched: rows.length,
+  };
 }
 
 /** Make sure a repo webhook points at Tandem (used by /watch). */
@@ -445,7 +722,7 @@ export async function ensureRepoWebhook(
 // ── Website-parity operations ──────────────────────────────────────
 
 export async function searchRepos(conn: GithubConn, q: string, perPage = 8) {
-  const token = await githubAccessToken(conn);
+  const token = await githubAccessToken(conn, "user");
   const data = await gh(token, `${API}/search/repositories?q=${encodeURIComponent(q)}&per_page=${perPage}&sort=updated`);
   return ((data.items ?? []) as any[]).map((r) => ({
     fullName: r.full_name,
@@ -458,7 +735,7 @@ export async function searchRepos(conn: GithubConn, q: string, perPage = 8) {
 }
 
 export async function searchIssues(conn: GithubConn, q: string, perPage = 8) {
-  const token = await githubAccessToken(conn);
+  const token = await githubAccessToken(conn, "user");
   const data = await gh(token, `${API}/search/issues?q=${encodeURIComponent(q)}&per_page=${perPage}`);
   return ((data.items ?? []) as any[]).map((i) => ({
     number: i.number,
@@ -497,6 +774,7 @@ export async function getCommit(conn: GithubConn, full: string, sha: string) {
     date: c.commit?.author?.date,
     url: c.html_url,
     stats: { additions: c.stats?.additions ?? 0, deletions: c.stats?.deletions ?? 0 },
+    filesTotal: ((c.files ?? []) as any[]).length,
     files: ((c.files ?? []) as any[]).slice(0, 15).map((f) => ({
       name: f.filename,
       additions: f.additions ?? 0,
@@ -506,19 +784,56 @@ export async function getCommit(conn: GithubConn, full: string, sha: string) {
   };
 }
 
+export interface CheckSummary {
+  total: number;
+  passed: number;
+  failed: number;
+  pending: number;
+}
+
+/** Pure check-runs rollup (unit-tested). */
+export function summarizeChecks(runs: { status?: string; conclusion?: string | null }[]): CheckSummary {
+  const out: CheckSummary = { total: runs.length, passed: 0, failed: 0, pending: 0 };
+  for (const r of runs) {
+    if (r.status !== "completed") out.pending++;
+    else if (["success", "neutral", "skipped"].includes(r.conclusion ?? "")) out.passed++;
+    else out.failed++;
+  }
+  return out;
+}
+
 export async function getPR(conn: GithubConn, full: string, number: number) {
   if (!positiveId(number)) throw new ProviderError("Invalid pull request number.");
   const repo = parseRepo(full);
   if (!repo) throw new ProviderError(`"${full}" isn't in owner/name form.`);
   const token = await githubAccessToken(conn);
   const p = await gh(token, `${API}/repos/${repo.owner}/${repo.repo}/pulls/${number}`);
+  // Best-effort checks summary for the head commit; null = unavailable,
+  // never a reason to fail the PR view/merge confirmation.
+  let checks: CheckSummary | null = null;
+  const headSha = p.head?.sha;
+  if (headSha) {
+    try {
+      const data = await gh(
+        token,
+        `${API}/repos/${repo.owner}/${repo.repo}/commits/${encodeURIComponent(headSha)}/check-runs?per_page=100`
+      );
+      checks = summarizeChecks((data.check_runs ?? []) as any[]);
+    } catch {
+      checks = null;
+    }
+  }
   return {
     number: p.number,
     title: p.title,
     body: String(p.body ?? "").slice(0, 500),
     state: p.state,
+    merged: Boolean(p.merged),
     draft: Boolean(p.draft),
-    mergeable: p.mergeable,
+    // null means GitHub hasn't computed mergeability yet — not "yes".
+    mergeable: (p.mergeable ?? null) as boolean | null,
+    mergeableState: (p.mergeable_state ?? undefined) as string | undefined,
+    checks,
     url: p.html_url,
     author: p.user?.login ?? "?",
     head: p.head?.ref ?? "?",
@@ -600,7 +915,7 @@ export async function labelIssue(conn: GithubConn, full: string, number: number,
 export async function starRepo(conn: GithubConn, full: string) {
   const repo = parseRepo(full);
   if (!repo) throw new ProviderError(`"${full}" isn't in owner/name form.`);
-  const token = await githubAccessToken(conn);
+  const token = await githubAccessToken(conn, "user");
   await gh(token, `${API}/user/starred/${repo.owner}/${repo.repo}`, { method: "PUT", body: {} });
   return true;
 }
@@ -608,7 +923,7 @@ export async function starRepo(conn: GithubConn, full: string) {
 export async function unstarRepo(conn: GithubConn, full: string) {
   const repo = parseRepo(full);
   if (!repo) throw new ProviderError(`"${full}" isn't in owner/name form.`);
-  const token = await githubAccessToken(conn);
+  const token = await githubAccessToken(conn, "user");
   await gh(token, `${API}/user/starred/${repo.owner}/${repo.repo}`, { method: "DELETE" });
   return true;
 }
@@ -616,7 +931,7 @@ export async function unstarRepo(conn: GithubConn, full: string) {
 export async function forkRepo(conn: GithubConn, full: string) {
   const repo = parseRepo(full);
   if (!repo) throw new ProviderError(`"${full}" isn't in owner/name form.`);
-  const token = await githubAccessToken(conn);
+  const token = await githubAccessToken(conn, "user");
   const f = await gh(token, `${API}/repos/${repo.owner}/${repo.repo}/forks`, { method: "POST", body: {} });
   return { fullName: f.full_name, url: f.html_url };
 }
@@ -639,6 +954,18 @@ export async function deleteRepo(conn: GithubConn, full: string) {
   const token = await githubAccessToken(conn);
   await gh(token, `${API}/repos/${repo.owner}/${repo.repo}`, { method: "DELETE" });
   return true;
+}
+
+export async function getRun(conn: GithubConn, full: string, runId: number) {
+  if (!positiveId(runId)) throw new ProviderError("Invalid run id.");
+  const repo = parseRepo(full);
+  if (!repo) throw new ProviderError(`"${full}" isn't in owner/name form.`);
+  const token = await githubAccessToken(conn);
+  const r = await gh(token, `${API}/repos/${repo.owner}/${repo.repo}/actions/runs/${runId}`);
+  return {
+    id: r.id, name: r.name, status: r.status, conclusion: r.conclusion,
+    url: r.html_url, branch: r.head_branch, createdAt: r.created_at,
+  };
 }
 
 export async function cancelRun(conn: GithubConn, full: string, runId: number) {

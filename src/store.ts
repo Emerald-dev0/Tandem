@@ -277,7 +277,7 @@ export async function consumeOAuthState(
 
 export async function getSettings(userId: number): Promise<UserSettings> {
   const raw = await getStorage().get(settingsKey(userId));
-  const defaults: UserSettings = { digestEnabled: true, notificationsEnabled: true };
+  const defaults: UserSettings = { digestEnabled: false, notificationsEnabled: false };
   return raw ? { ...defaults, ...(JSON.parse(raw) as Partial<UserSettings>) } : defaults;
 }
 
@@ -397,13 +397,13 @@ export async function getTask(userId: number, taskId: string): Promise<Task | un
 }
 
 export async function listTasks(userId: number, limit = 10): Promise<Task[]> {
-  const keys = (await getStorage().list(`tandem:task:${userId}:`)).reverse(); // newest-ish first
+  const keys = await getStorage().list(`tandem:task:${userId}:`);
   const out: Task[] = [];
-  for (const k of keys.slice(0, limit)) {
+  for (const k of keys) {
     const raw = await getStorage().get(k);
     if (raw) out.push(JSON.parse(raw) as Task);
   }
-  return out.sort((a, b) => (a.createdAt < b.createdAt ? 1 : -1));
+  return out.sort((a, b) => (a.createdAt < b.createdAt ? 1 : -1)).slice(0, limit);
 }
 
 // ── Bot identity (for OAuth deep links back to Telegram) ────────────
@@ -414,4 +414,73 @@ export async function setBotUsername(username: string): Promise<void> {
 
 export async function getBotUsername(): Promise<string | undefined> {
   return (await getStorage().get("tandem:bot:username")) ?? undefined;
+}
+
+// ── Persisted confirmations (survive serverless instances) ─────────
+
+export interface StoredConfirmation {
+  kind: string;
+  argsEnc: string;
+  ownerId: number;
+  chatId: number;
+  expiresAt: number;
+}
+
+const confirmKey = (id: string) => `tandem:confirm:${id}`;
+
+export async function saveConfirmation(id: string, entry: StoredConfirmation): Promise<void> {
+  await getStorage().set(confirmKey(id), JSON.stringify(entry));
+}
+
+/** Atomic single-use consume. Expired entries are deleted and rejected. */
+export async function consumeConfirmation(id: string): Promise<StoredConfirmation | null> {
+  const raw = await getStorage().consume(confirmKey(id));
+  if (!raw) return null;
+  try {
+    const entry = JSON.parse(raw) as StoredConfirmation;
+    if (Date.now() > entry.expiresAt) return null;
+    return entry;
+  } catch {
+    return null;
+  }
+}
+
+// ── Opportunistic TTL cleanup ───────────────────────────────────────
+
+/**
+ * Delete expired OAuth states, confirmations, pending states, old tasks
+ * and webhook delivery dedup keys. Bounded scan; safe to call from cron
+ * or occasionally on write paths. Returns how many keys were removed.
+ */
+export async function cleanupExpiredKeys(maxScan = 500): Promise<number> {
+  const kv = getStorage();
+  let removed = 0;
+  const now = Date.now();
+  const prefixes: [string, number][] = [
+    ["tandem:oauth:state:", OAUTH_STATE_TTL_MS],
+    ["tandem:confirm:", 10 * 60 * 1000],
+    ["tandem:pending:", PENDING_TTL_MS],
+    ["tandem:delivery:", 7 * 24 * 3600 * 1000],
+    ["tandem:update:", 7 * 24 * 3600 * 1000],
+  ];
+  for (const [prefix, ttl] of prefixes) {
+    const keys = (await kv.list(prefix).catch(() => [] as string[])).slice(0, maxScan);
+    for (const k of keys) {
+      const raw = await kv.get(k).catch(() => null);
+      if (!raw) continue;
+      let created = NaN;
+      try {
+        const parsed = JSON.parse(raw) as Record<string, unknown>;
+        const stamp = parsed.createdAt ?? parsed.startedAt ?? parsed.expiresAt;
+        created = typeof stamp === "number" ? stamp - ttl : new Date(String(stamp)).getTime();
+      } catch {
+        created = NaN; // dedup markers are plain "1"; age unknown, keep
+      }
+      if (Number.isFinite(created) && now - created > ttl) {
+        await kv.del(k).catch(() => {});
+        removed++;
+      }
+    }
+  }
+  return removed;
 }

@@ -287,6 +287,8 @@ globalThis.fetch = async (url, opts = {}) => {
         owner: { login: "octo" },
       },
     ]);
+  if (u.includes("/contents/b.ts") && method === "GET")
+    return jsonResponse({ message: "Not Found" }, 404);
   if (u.includes("/contents/") && method === "GET")
     return jsonResponse({
       path: "a.ts",

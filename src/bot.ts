@@ -24,17 +24,18 @@ import {
 } from "./store.js";
 import {
   mainMenuKeyboard,
-  welcomeKeyboard,
+  homeKeyboard,
   connectKeyboard,
   githubKeyboard,
-  deploymentsKeyboard,
-  infraKeyboard,
+  vercelKeyboard,
+  shipKeyboard,
   settingsKeyboard,
   cancelFlowKeyboard,
   disconnectKeyboard,
   connectDoneKeyboard,
   genKeyKeyboard,
 } from "./keyboards.js";
+import { VERSION } from "./version.js";
 import { PROVIDER_LIST, providerDef, validateToken, ProviderError } from "./providers/index.js";
 import * as cfOps from "./providers/cloudflare.js";
 import { vaultReady, generateKey, randomHex } from "./vault.js";
@@ -42,7 +43,7 @@ import { storageMode } from "./storage.js";
 import { connectOptions, storageProvider, type OAuthProvider } from "./oauth.js";
 import { parse as nlpParse } from "./nlp.js";
 import { checkLimit, LIMITS } from "./ratelimit.js";
-import { escapeHtml, looksSecret, runConfirm, userFromCtx, comingSoon, askConfirm, withProvider } from "./commands/shared.js";
+import { escapeHtml, looksSecret, runConfirm, runConfirmAction, registerConfirmAction, askConfirmAction, parseArgs, userFromCtx, comingSoon, withProvider } from "./commands/shared.js";
 
 // Command modules (Phases 3–9)
 import { register as registerGithub, cmdRepos, cmdCreateRepo, cmdSearch, cmdStar, cmdUnstar, cmdFork, cmdCommits, cmdCommitInfo, cmdPr, cmdIssue, cmdRepoEdit, cmdRepoDelete } from "./commands/github.js";
@@ -55,48 +56,94 @@ import {
 } from "./commands/monitoring.js";
 import { register as registerWorkflows, cmdRun, cmdWorkflows } from "./commands/workflows.js";
 
-export const BOT_COMMANDS = [
-  { command: "start", description: "Start Tandem and initialize account" },
-  { command: "help", description: "Show help and available commands" },
-  { command: "commands", description: "Display the command directory" },
-  { command: "connect", description: "Connect an external provider" },
-  { command: "connections", description: "List connected providers" },
-  { command: "disconnect", description: "Disconnect a provider" },
-  { command: "repos", description: "List GitHub repositories" },
-  { command: "create_repo", description: "Create a repository" },
-  { command: "deploy", description: "Trigger a deployment" },
-  { command: "deployments", description: "List deployments" },
-  { command: "projects", description: "List Vercel projects" },
-  { command: "zones", description: "List Cloudflare zones" },
-  { command: "dns", description: "List DNS records" },
-  { command: "services", description: "List Render services" },
-  { command: "workflows", description: "List multi-step workflows" },
-  { command: "run", description: "Run a workflow" },
-  { command: "activity", description: "Unified activity feed" },
-  { command: "watch", description: "Watch a repo for events" },
-  { command: "alerts", description: "Manage alert rules" },
-  { command: "status", description: "Show Tandem and integration status" },
-  { command: "diagnose", description: "Run a full health check" },
-  { command: "profile", description: "View account information" },
-  { command: "settings", description: "Manage personal settings" },
-  { command: "workspace", description: "View or switch workspace" },
-  { command: "cancel", description: "Cancel an active operation" },
-];
+export function botCommands() {
+  const base = [
+    { command: "start", description: "Home screen" },
+    { command: "help", description: "Help by section" },
+    { command: "connect", description: "Connect GitHub, Vercel and more" },
+    { command: "connections", description: "Connected providers" },
+    { command: "disconnect", description: "Disconnect a provider" },
+    { command: "repos", description: "List GitHub repositories" },
+    { command: "create_repo", description: "Create a repository" },
+    { command: "deploy", description: "Deploy a Vercel project" },
+    { command: "deployments", description: "List deployments" },
+    { command: "projects", description: "List Vercel projects" },
+    { command: "workflows", description: "Multi-step workflows" },
+    { command: "run", description: "Run a workflow" },
+    { command: "activity", description: "Recent activity" },
+    { command: "watch", description: "Watch a repo for events" },
+    { command: "alerts", description: "Alert rules for watched repos" },
+    { command: "status", description: "Connection status" },
+    { command: "diagnose", description: "Health check" },
+    { command: "profile", description: "Your profile" },
+    { command: "settings", description: "Settings" },
+    { command: "cancel", description: "Cancel the current flow" },
+  ];
+  // Held-back providers get no menu entries until they are enabled.
+  if (providerEnabled("cloudflare")) {
+    base.push({ command: "zones", description: "List Cloudflare zones" });
+    base.push({ command: "dns", description: "List DNS records" });
+  }
+  if (providerEnabled("render")) {
+    base.push({ command: "services", description: "List Render services" });
+  }
+  return base;
+}
+
+export const BOT_COMMANDS = botCommands();
 
 export async function registerCommands(bot: Telegraf) {
   // Telegram only accepts [a-z0-9_] in command names — normalize hyphens.
-  const sanitized = BOT_COMMANDS.map((c) => ({
+  const sanitized = botCommands().map((c) => ({
     ...c,
     command: c.command.replace(/-/g, "_"),
   }));
   await bot.telegram.setMyCommands(sanitized);
 }
 
-const MENU_LABELS = new Set(["🚀 Create", "🐙 GitHub", "☁️ Deployments", "🌐 Infrastructure", "📊 Activity", "⚙️ Settings"]);
+const MENU_LABELS = new Set(["🐙 GitHub", "▲ Vercel", "🚀 Ship", "📊 Activity", "🔌 Connections", "⚙️ Settings", "🚀 Create", "☁️ Deployments", "🌐 Infrastructure"]);
 
 // (comingSoon lives in commands/shared.ts — Cloudflare/Render launch holdback.)
 
-// ── Connect flows (Phase 2 + OAuth) ─────────────────────────────────
+export function isOwnerCtx(ctx: Context): boolean {
+  return (
+    (config.ownerId > 0 && ctx.from?.id === config.ownerId) ||
+    (config.ownerUsername !== "" &&
+      (ctx.from?.username ?? "").toLowerCase() === config.ownerUsername.toLowerCase())
+  );
+}
+
+/** The one home screen: state-aware, edited in place from callbacks. */
+export async function showHome(ctx: Context, edit = false) {
+  const user = await userFromCtx(ctx);
+  const conns = user ? await listConnections(user.telegramUserId) : [];
+  const connected = conns.map((c) => c.provider);
+  const status = PROVIDER_LIST.filter((p) => providerEnabled(p.name))
+    .map((p) => {
+      const c = conns.find((x) => x.provider === p.name);
+      return c ? `${p.icon} ${p.displayName} connected${c.identity ? ` as ${escapeHtml(c.identity)}` : ""}` : `${p.icon} ${p.displayName} not connected`;
+    })
+    .join(" · ");
+  const held = PROVIDER_LIST.filter((p) => !providerEnabled(p.name)).map((p) => p.displayName);
+  const next = !connected.includes("github")
+    ? "Connect GitHub first, then Vercel to deploy."
+    : !connected.includes("vercel")
+      ? "GitHub is in. Connect Vercel when you want to deploy."
+      : "Try: \"list my repos\" or \"deploy my-app\".";
+  const text =
+    `🏠 <b>Tandem home</b>\n\n${status}\n` +
+    (held.length ? `<i>${held.join(" and ")} coming soon.</i>\n` : "") +
+    `\n${next}`;
+  const extra = { parse_mode: "HTML" as const, reply_markup: homeKeyboard(connected).reply_markup };
+  if (edit && ctx.callbackQuery?.message) {
+    try {
+      return await ctx.editMessageText(text, extra);
+    } catch { /* message too old or unchanged; fall through to a fresh one */ }
+  }
+  return ctx.reply(text, extra);
+}
+
+// ── Connect flows ───────────────────────────────────────────────────
 
 async function startConnect(ctx: Context, providerRaw: string) {
   const provider = storageProvider(providerRaw as OAuthProvider);
@@ -104,20 +151,36 @@ async function startConnect(ctx: Context, providerRaw: string) {
     return comingSoon(ctx, provider === "cloudflare" ? "Cloudflare" : "Render");
   }
   const def = providerDef(provider);
-  if (!def) return ctx.reply(`Unknown provider "${escapeHtml(providerRaw)}".`);
+  if (!def) {
+    return ctx.reply(
+      `Unknown provider "${escapeHtml(providerRaw)}". Try /connect github or /connect vercel.`,
+      { parse_mode: "HTML" }
+    );
+  }
   const user = await userFromCtx(ctx);
   if (!user) return ctx.reply("I couldn't identify your Telegram account.");
 
   const existing = await getConnection(user.telegramUserId, provider);
-  if (existing) {
+  if (existing && !(ctx as unknown as { _replace?: boolean })._replace) {
     return ctx.reply(
-      `${def.icon} <b>${def.displayName}</b> is already connected${existing.identity ? ` as ${escapeHtml(existing.identity)}` : ""} (via ${escapeHtml(existing.authType)}).\n\n` +
-        `Use /disconnect ${provider} first if you want to replace it.`,
-      { parse_mode: "HTML" }
+      `${def.icon} <b>${def.displayName}</b> is already connected${existing.identity ? ` as ${escapeHtml(existing.identity)}` : ""} (via ${escapeHtml(existing.authType)}).`,
+      {
+        parse_mode: "HTML",
+        reply_markup: Markup.inlineKeyboard([
+          [Markup.button.callback("🔁 Replace connection", `replace:${provider}`)],
+          [Markup.button.callback("⬅️ Home", "nav:home")],
+        ]).reply_markup,
+      }
     );
   }
 
   if (!vaultReady()) {
+    if (!isOwnerCtx(ctx)) {
+      return ctx.reply(
+        "🔐 This instance is not ready to store credentials yet. The owner needs to finish setup first.",
+        { parse_mode: "HTML" }
+      );
+    }
     return ctx.reply(
       `🔐 <b>Encryption key required first</b>\n\n` +
         `Before I store any provider credential, Tandem needs an <b>ENCRYPTION_KEY</b> ` +
@@ -143,10 +206,11 @@ async function startConnect(ctx: Context, providerRaw: string) {
   buttons.push([Markup.button.callback("🔑 I'll paste a token instead", `paste:${provider}`)]);
   buttons.push([Markup.button.callback("🚫 Cancel", "flow:cancel")]);
 
+  const mine = options.filter((o) => storageProvider(o.provider) === provider);
   const how =
-    options.length > 0
+    mine.length > 0
       ? `Tap <b>Log in</b> and Tandem gets access the official way — nothing to copy.`
-      : `${escapeHtml(def.tokenHelp)}\n\nThen <b>paste it here</b>.`;
+      : `${escapeHtml(def.tokenHelp)}\n\nThen tap paste below and send it here.`;
 
   return ctx.reply(
     `${def.icon} <b>Connect ${def.displayName}</b>\n\n${how}\n\n` +
@@ -159,44 +223,86 @@ async function startConnect(ctx: Context, providerRaw: string) {
 
 // ── Help text ───────────────────────────────────────────────────────
 
-const helpText = `
-<b>Tandem — Help</b>
+export function helpText(): string {
+  const cf = providerEnabled("cloudflare");
+  const render = providerEnabled("render");
+  return `
+<b>Tandem help</b>
 
 <b>Connect</b>
-/connect — Log in with GitHub or Vercel (or paste a token)
-/connections · /disconnect · /reconnect · /permissions · /integration
+/connect — log in or paste a token
+/connections · /disconnect · /reconnect · /permissions
 
 <b>GitHub</b>
-/repos · /create_repo · /repo · /repo-edit · /repo-delete · /file · /commit
-/branch · /branches · /commits · /commit-info · /search · /star · /unstar · /fork
-/pr · /prs · /issue · /issues · /release · /releases · /workflow · /runs · /collaborators
+/repos [page] · /create_repo &lt;name&gt; [private|public]
+/repo owner/name · /file owner/name path · /commit owner/name path "msg" "content"
+/branches owner/name · /commits owner/name · /search query
+/pr list owner/name · /issue list owner/name · /runs owner/name
+/star owner/name · /fork owner/name · /repo_delete owner/name
 
 <b>Vercel</b>
-/projects · /create-project · /project · /project-delete · /deploy · /redeploy
-/deployments · /deployment · /deployment-cancel · /promote · /env · /domains
-/domain-remove · /logs
-
-<b>Coming soon</b>
-☁️ Cloudflare (zones, DNS, cache) · 🟣 Render (services, deploys)
-
-<b>Workflows & monitoring</b>
-/workflows · /run · /diagnose · /activity · /watch · /unwatch
-/alerts · /digest · /history · /tasks · /notifications
+/projects · /project name · /deploy project · /deployments [project]
+/env project · /domains project · /logs deployment_id · /promote deployment_id
+${cf ? `
+<b>Cloudflare</b>
+/zones · /dns zone · /dns_add zone TYPE name "content" · /purge zone
+` : ""}${render ? `
+<b>Render</b>
+/services · /service id · /restart id
+` : ""}
+<b>Workflows and monitoring</b>
+/workflows · /run ship_it name · /diagnose · /activity
+/watch owner/name · /alerts · /notifications · /digest · /tasks
 
 <b>Account</b>
-/start · /help · /commands · /profile · /status · /settings · /workspace · /cancel · /login · /logout
+/start · /profile · /status · /settings · /cancel
 
-💬 Or just <b>talk to me</b> — "create a private repo called calder-api",
-"deploy my-app to vercel", "search for auth bug", "star owner/repo",
-"comment on pr 12 in owner/repo looks good", "promote dpl_x".
-
-<i>Tandem v0.4.1 — /status shows the full build state.</i>
+Or type it plainly: "create a private repo called calder-api",
+"deploy my-app", "list my repos", "star owner/repo".
+${!cf || !render ? `<i>Coming soon: ${[!cf && "Cloudflare", !render && "Render"].filter(Boolean).join(" and ")}.</i>\n` : ""}
+<i>Tandem v${VERSION}</i>
 `.trim();
+}
 
 // ── Bot factory ─────────────────────────────────────────────────────
 
 export function createBot() {
   const bot = new Telegraf(config.botToken);
+
+  // Persisted confirmation: env value arrives via pending intake, is stored
+  // encrypted inside the confirmation descriptor, never in plain text.
+  registerConfirmAction("nlp.dispatch", async (ctx, args) => {
+    const command = String(args.command ?? "");
+    const cmdArgs = Array.isArray(args.args) ? args.args.map(String) : [];
+    const table: Record<string, (c: Context, a: string[]) => Promise<unknown>> = {
+      star: cmdStar,
+      unstar: cmdUnstar,
+      fork: cmdFork,
+      pr: cmdPr,
+      issue: cmdIssue,
+    };
+    const fn = table[command];
+    if (fn) await fn(ctx, cmdArgs);
+    else await ctx.reply("That action is no longer available. Run the command again.");
+  });
+
+  registerConfirmAction("env.set", async (ctx, args) => {
+    const project = String(args.project ?? "");
+    const key = String(args.key ?? "");
+    const value = String(args.value ?? "");
+    await withProvider(ctx, "vercel", "env.set", async (conn) => {
+      const vc = await import("./providers/vercel.js");
+      const scope = vc.vercelScopeFromIdentity(conn.identity);
+      const vars = await vc.listEnv(conn.token, project, scope);
+      const matches = vars.filter((v: { key: string; id: string }) => v.key === key);
+      if (matches.length > 1) {
+        return `⚠️ <code>${escapeHtml(key)}</code> exists in ${matches.length} targets on ${escapeHtml(project)}. Remove the duplicates in Vercel first so I do not update the wrong one.`;
+      }
+      if (matches.length === 1) await vc.updateEnv(conn.token, project, matches[0].id, value, scope);
+      else await vc.setEnv(conn.token, project, key, value, ["production"], scope);
+      return `✅ Env <code>${escapeHtml(key)}</code> ${matches.length ? "updated" : "set"} on ${escapeHtml(project)} (production).`;
+    });
+  });
 
   // Access control + rate limit for every update. Private chats only:
   // tokens, confirmations and provider data must never land in a group.
@@ -228,48 +334,64 @@ export function createBot() {
       return ctx.reply(`⏳ Slow down a little — try again in ${limit.retryAfterSec}s.`);
     }
     if (ctx.callbackQuery) await ctx.answerCbQuery().catch(() => {});
+    // A command or menu tap cancels any pending input flow, with a note,
+    // so a forgotten flow can never eat the next innocent message.
+    const msgText = ctx.message && "text" in ctx.message ? ctx.message.text : "";
+    const cbData = ctx.callbackQuery && "data" in ctx.callbackQuery ? String(ctx.callbackQuery.data) : "";
+    const isFlowTap = /^(nav:|welcome:|settings:|github:|deploy:|vercel:|ship:|soon:)/.test(cbData);
+    if ((msgText.startsWith("/") && !msgText.startsWith("/cancel")) || MENU_LABELS.has(msgText) || isFlowTap) {
+      const pending = await getPending(ctx.from.id).catch(() => undefined);
+      if (pending) {
+        await clearPending(ctx.from.id).catch(() => {});
+        await ctx.reply("↩️ Cancelled the pending step. Nothing was saved.").catch(() => {});
+      }
+    }
     return next();
   });
 
   // ── /start ────────────────────────────────────────────────────────
   bot.start(async (ctx) => {
     const user = await userFromCtx(ctx);
-    const name = escapeHtml(user?.firstName ?? "there");
-    const isNew = user && user.createdAt.getTime() > Date.now() - 5000;
+    const isNew = Boolean(user && user.createdAt.getTime() > Date.now() - 5000);
     const payload = ctx.startPayload ?? "";
 
-    // OAuth deep-link results (t.me/bot?start=connected_github …).
     if (payload.startsWith("connected_")) {
       const provider = payload.slice("connected_".length);
       const def = providerDef(provider);
-      if (!def) return ctx.reply("✅ Connected! Send /connections to see your services.");
-      await logActivity(user?.telegramUserId ?? ctx.from!.id, provider, "connected", "via login flow");
+      const conns = user ? await listConnections(user.telegramUserId) : [];
+      const conn = conns.find((c) => c.provider === provider);
+      if (!def) return showHome(ctx);
       return ctx.reply(
-        `${def.icon} <b>${def.displayName} connected!</b>\n\n` +
-          `Your credential is encrypted in the vault. See everything with /connections.`,
+        `${def.icon} <b>${def.displayName} connected!</b>${conn?.identity ? `\nAccount: ${escapeHtml(conn.identity)}` : ""}\n\nWhat next?`,
         { parse_mode: "HTML", reply_markup: connectDoneKeyboard(provider).reply_markup }
       );
     }
     if (payload.startsWith("oauth_fail_")) {
-      return ctx.reply("😕 Connection didn't finish. Send /connect to try again.");
+      const provider = payload.slice("oauth_fail_".length);
+      const def = providerDef(provider);
+      return ctx.reply(
+        `😕 ${def ? escapeHtml(def.displayName) : "That"} connection did not finish. Nothing was saved.`,
+        {
+          parse_mode: "HTML",
+          reply_markup: Markup.inlineKeyboard([
+            [Markup.button.callback("🔌 Try connecting again", def ? `connect:${provider}` : "welcome:connect")],
+            [Markup.button.callback("🏠 Home", "nav:home")],
+          ]).reply_markup,
+        }
+      );
     }
 
-    await ctx.reply(
-      `👋 Hey ${name}, welcome to <b>Tandem</b>.\n\n` +
-        `Your development ecosystem, connected in one place.\n\n` +
-        `🐙 <b>GitHub</b> · ▲ <b>Vercel</b> — create repositories, deploy applications ` +
-        `and manage infrastructure directly from Telegram.\n` +
-        `⏳ Coming soon: ☁️ Cloudflare · 🟣 Render.\n\n` +
-        `✨ <b>Connect your tools. Tell Tandem what you need. Get it done.</b>\n\n` +
-        (isNew ? `🆕 I've created your account and workspace.\n\n` : ``) +
-        `What would you like to do first?`,
-      { parse_mode: "HTML", reply_markup: welcomeKeyboard.reply_markup }
-    );
-    await ctx.reply("Use the menu below anytime 👇", { reply_markup: mainMenuKeyboard.reply_markup });
+    if (isNew) {
+      await ctx.reply("👋 Welcome to <b>Tandem</b>. The menu below stays handy.", {
+        parse_mode: "HTML",
+        reply_markup: mainMenuKeyboard.reply_markup,
+      });
+    }
+    return showHome(ctx);
   });
 
-  bot.command("help", (ctx) => ctx.reply(helpText, { parse_mode: "HTML" }));
-  bot.command("commands", (ctx) => ctx.reply(helpText, { parse_mode: "HTML" }));
+  bot.command("help", (ctx) => ctx.reply(helpText(), { parse_mode: "HTML" }));
+  bot.command("commands", (ctx) => ctx.reply(helpText(), { parse_mode: "HTML" }));
 
   // ── Account commands ──────────────────────────────────────────────
   bot.command("profile", async (ctx) => {
@@ -306,7 +428,7 @@ export function createBot() {
         (ctx.from?.username ?? "").toLowerCase() === config.ownerUsername.toLowerCase());
     const instanceLines = isOwner ? `Users: ${await userCount()}\nStorage: ${storage}\nVault: ${vault}\n` : "";
     return ctx.reply(
-      `<b>📊 Tandem status</b> v0.4.1\n\nBot: 🟢 online\n${instanceLines}\n${lines.join("\n")}\n\n/diagnose for a full health check.`,
+      `<b>📊 Tandem status</b> v${VERSION}\n\nBot: 🟢 online\n${instanceLines}\n${lines.join("\n")}\n\n/diagnose for a full health check.`,
       { parse_mode: "HTML" }
     );
   };
@@ -338,8 +460,7 @@ export function createBot() {
     const user = await userFromCtx(ctx);
     return ctx.reply(
       `🏠 <b>Workspace</b>\n\nYou're in <code>${user?.workspaceId ?? "—"}</code>.\n\n` +
-        "Tandem is built workspace-first, so team workspaces can be added later " +
-        "without redesigning anything.",
+        "One workspace per account today. Team workspaces are not available yet.",
       { parse_mode: "HTML" }
     );
   });
@@ -357,8 +478,11 @@ export function createBot() {
   bot.command("connect", async (ctx) => {
     const text = ctx.message && "text" in ctx.message ? ctx.message.text : "";
     const arg = text.split(/\s+/)[1]?.toLowerCase();
-    if (arg && (providerDef(arg) || arg === "github_app")) {
-      return startConnect(ctx, arg);
+    if (arg) {
+      if (providerDef(arg) || arg === "github_app") return startConnect(ctx, arg);
+      return ctx.reply(`Unknown provider "${escapeHtml(arg)}". Try /connect github or /connect vercel.`, {
+        parse_mode: "HTML",
+      });
     }
 
     const user = await userFromCtx(ctx);
@@ -370,9 +494,12 @@ export function createBot() {
         `🔐 <b>Encryption key required first</b>\n\n` +
           `Before I store any provider credential, Tandem needs an <b>ENCRYPTION_KEY</b> ` +
           `to lock it in the vault (AES-256-GCM).\n\n` +
-          `Tap below and I'll generate one — save it in Vercel (Settings → Environment Variables), ` +
-          `Redeploy, then send /connect again.`,
-        { parse_mode: "HTML", reply_markup: genKeyKeyboard().reply_markup }
+          (isOwnerCtx(ctx)
+          ? `Tap below and I'll generate one — save it in Vercel (Settings → Environment Variables), Redeploy, then send /connect again.`
+          : `The instance owner needs to finish setup before credentials can be stored.`),
+        isOwnerCtx(ctx)
+          ? { parse_mode: "HTML", reply_markup: genKeyKeyboard().reply_markup }
+          : { parse_mode: "HTML" }
       );
     }
 
@@ -387,11 +514,16 @@ export function createBot() {
       ]);
     }
     for (const p of PROVIDER_LIST) {
-      if (!providerEnabled(p.name)) continue; // held back
-      buttons.push([Markup.button.callback(`🔑 ${p.displayName} — paste a token`, `connect:${p.name}`)]);
+      if (!providerEnabled(p.name)) continue; // held back: no dead buttons
+      buttons.push([Markup.button.callback(`${p.icon} ${p.displayName} — log in or paste token`, `connect:${p.name}`)]);
     }
-    buttons.push([Markup.button.callback("⏳ Cloudflare & Render — coming soon", "soon:more")]);
-    buttons.push([Markup.button.callback("⬅️ Back", "welcome:back")]);
+    const held = PROVIDER_LIST.filter((p) => !providerEnabled(p.name));
+    if (held.length) {
+      buttons.push([
+        Markup.button.callback(`⏳ ${held.map((p) => p.displayName).join(" & ")} — coming soon`, "soon:more"),
+      ]);
+    }
+    buttons.push([Markup.button.callback("⬅️ Home", "nav:home")]);
 
     const intro =
       options.length > 0
@@ -461,105 +593,94 @@ export function createBot() {
   registerWorkflows(bot);
 
   // ── Inline button callbacks ───────────────────────────────────────
-  bot.action("welcome:get_started", async (ctx) => {
-    const user = await userFromCtx(ctx);
-    const buttons: any[] = [];
-    for (const opt of connectOptions()) {
-      if (!user) break;
-      if (!providerEnabled(storageProvider(opt.provider))) continue;
-      const nonce = randomHex(16);
-      await saveOAuthState(nonce, user.telegramUserId, opt.provider);
-      buttons.push([
-        Markup.button.url(opt.label, `${config.publicBaseUrl}/api/oauth/start?provider=${opt.provider}&state=${nonce}`),
-      ]);
+  const editScreen = async (ctx: Context, text: string, keyboard: { reply_markup: unknown }) => {
+    const extra = { parse_mode: "HTML" as const, reply_markup: keyboard.reply_markup as never };
+    if (ctx.callbackQuery?.message) {
+      try { return await ctx.editMessageText(text, extra); } catch { /* fall through */ }
     }
-    buttons.push([Markup.button.callback("🔑 Paste a token instead", "welcome:connect")]);
-    return ctx.reply(
-      "🚀 <b>Let's go!</b>\n\n" +
-        "Step 1: Connect GitHub so Tandem can work with your repositories.\n" +
-        "Step 2: Connect Vercel to deploy them.\n" +
-        "Step 3: Try it — say \"create a private repo called my-app\".\n\n" +
-        "Tap below to start 👇",
-      { parse_mode: "HTML", reply_markup: Markup.inlineKeyboard(buttons).reply_markup }
-    );
+    return ctx.reply(text, extra);
+  };
+
+  bot.action("nav:home", (ctx) => showHome(ctx, true));
+  bot.action("welcome:back", (ctx) => showHome(ctx, true));
+  bot.action("welcome:get_started", (ctx) => showHome(ctx, true));
+  bot.action("nav:github", (ctx) =>
+    editScreen(ctx, "🐙 <b>GitHub</b>\n\nRepositories, pull requests, issues and Actions. Or type \"list my repos\".", githubKeyboard));
+  bot.action("nav:vercel", (ctx) =>
+    editScreen(ctx, "▲ <b>Vercel</b>\n\nProjects and production deployments. Or type \"deploy my-app\".", vercelKeyboard));
+  bot.action("nav:ship", (ctx) =>
+    editScreen(ctx, "🚀 <b>Ship</b>\n\nWorkflows show a full plan and ask before creating anything.", shipKeyboard));
+  bot.action("nav:settings", (ctx) =>
+    editScreen(ctx, "⚙️ <b>Settings</b>", settingsKeyboard));
+  bot.action("nav:activity", (ctx) => cmdActivity(ctx, []));
+
+  bot.action("welcome:connect", async (ctx) => {
+    const enabled = PROVIDER_LIST.filter((p) => providerEnabled(p.name)).map((p) => ({
+      name: p.name,
+      label: `${p.icon} ${p.displayName}`,
+    }));
+    return editScreen(ctx, "🔌 <b>Connect a service</b>\n\nPick one. Log in is the easy way where available.", connectKeyboard(enabled));
   });
 
-  bot.action("welcome:connect", (ctx) =>
-    ctx.reply("🔌 <b>Connect a service</b> — send /connect to pick one.", {
-      parse_mode: "HTML",
-      reply_markup: connectKeyboard.reply_markup,
-    })
-  );
-
-  bot.action("welcome:commands", (ctx) => ctx.reply(helpText, { parse_mode: "HTML" }));
-  bot.action("welcome:help", (ctx) => ctx.reply(helpText, { parse_mode: "HTML" }));
-
-  bot.action("welcome:back", (ctx) =>
-    ctx.reply("🏠 <b>Main menu</b>", { parse_mode: "HTML", reply_markup: welcomeKeyboard.reply_markup })
-  );
-
-  bot.action("flow:noop", (ctx) => ctx.reply("OK — paste the token here whenever you're ready (or /cancel)."));
+  bot.action("welcome:commands", (ctx) => editScreen(ctx, helpText(), Markup.inlineKeyboard([[Markup.button.callback("⬅️ Home", "nav:home")]])));
+  bot.action("welcome:help", (ctx) => editScreen(ctx, helpText(), Markup.inlineKeyboard([[Markup.button.callback("⬅️ Home", "nav:home")]])));
 
   bot.action("flow:cancel", async (ctx) => {
     const user = await userFromCtx(ctx);
     if (user) await clearPending(user.telegramUserId);
-    return ctx.reply("✅ Cancelled.");
+    return editScreen(ctx, "✅ Cancelled. Nothing is pending.", Markup.inlineKeyboard([[Markup.button.callback("🏠 Home", "nav:home")]]));
   });
 
   bot.action("flow:genkey", async (ctx) => {
-    await ctx.answerCbQuery().catch(() => {});
-    const isOwner =
-      (config.ownerId > 0 && ctx.from?.id === config.ownerId) ||
-      (config.ownerUsername !== "" &&
-        (ctx.from?.username ?? "").toLowerCase() === config.ownerUsername.toLowerCase()) ||
-      (!config.isProduction && !config.ownerId && !config.ownerUsername);
-    if (!isOwner) {
-      return ctx.reply("🔐 Only the instance owner can generate the encryption key. Ask them to set ENCRYPTION_KEY in the deployment environment.");
+    if (!isOwnerCtx(ctx) && !(!config.isProduction && !config.ownerId && !config.ownerUsername)) {
+      return ctx.reply("🔐 Only the instance owner can generate the encryption key.");
     }
     if (vaultReady()) {
-      return ctx.reply("🔐 ENCRYPTION_KEY is already configured. Send your token with /connect.");
+      return ctx.reply("🔐 ENCRYPTION_KEY is already configured. Send /connect to continue.");
     }
     const key = generateKey();
     return ctx.reply(
       `🔐 <b>Your new encryption key</b>\n\n<code>${key}</code>\n\n` +
-        `Now:\n` +
-        `1. Copy it\n` +
-        `2. Vercel → your project → Settings → Environment Variables\n` +
-        `3. Add <code>ENCRYPTION_KEY</code> with this value\n` +
-        `4. Redeploy, then run /connect again\n\n` +
-        `⚠️ <b>Delete this message</b> after saving — anyone with this key can unlock your stored tokens.`,
+        `Save it as <code>ENCRYPTION_KEY</code> in Vercel environment variables, redeploy, then /connect again.\n\n` +
+        `⚠️ <b>Delete this message</b> after saving.`,
       { parse_mode: "HTML" }
     );
   });
 
   bot.action(/^confirm:(.+)$/, async (ctx) => {
-    await ctx.answerCbQuery().catch(() => {});
     const key = ctx.match?.[1] ?? "";
     const ran = await runConfirm(key, ctx);
-    if (!ran) return ctx.reply("That confirmation expired or belongs to another user — run the command again.");
+    if (!ran) return ctx.reply("That confirmation expired or belongs to another user. Run the command again.");
+  });
+
+  bot.action(/^replace:([a-z_]+)$/, async (ctx) => {
+    const provider = (ctx.match?.[1] ?? "").toLowerCase();
+    const user = await userFromCtx(ctx);
+    if (!user || !providerDef(provider)) return ctx.reply("Unknown provider.");
+    await removeConnection(user.telegramUserId, provider);
+    await logActivity(user.telegramUserId, provider, "disconnected", "replace");
+    (ctx as unknown as { _replace?: boolean })._replace = true;
+    return startConnect(ctx, provider);
   });
 
   bot.action(/^paste:([a-z_]+)$/, async (ctx) => {
-    await ctx.answerCbQuery().catch(() => {});
     const provider = (ctx.match?.[1] ?? "").toLowerCase();
     const def = providerDef(provider);
     const user = await userFromCtx(ctx);
     if (!def || !user || !providerEnabled(provider)) return ctx.reply("That connect flow is not available.");
     await setPending(user.telegramUserId, { kind: `token:${provider}`, startedAt: new Date().toISOString() });
     return ctx.reply(
-      `🔑 Paste your <b>${def.displayName}</b> token now.\n\n${escapeHtml(def.tokenHelp)}\n\nI'll delete your token message and store it encrypted. /cancel to abort.`,
-      { parse_mode: "HTML" }
+      `🔑 <b>Waiting for your ${def.displayName} token.</b>\n\n${escapeHtml(def.tokenHelp)}\n\n` +
+        `Paste it as your next message. I will delete that message and store it encrypted. ` +
+        `Expires in 10 minutes. /cancel to stop.`,
+      { parse_mode: "HTML", reply_markup: cancelFlowKeyboard().reply_markup }
     );
   });
 
   bot.action(/^disconnect:([a-z]+)$/, async (ctx) => {
-    await ctx.answerCbQuery().catch(() => {});
     const provider = (ctx.match?.[1] ?? "").toLowerCase();
     if (!providerDef(provider)) return ctx.reply("Unknown provider.");
-    return ctx.reply(`Really disconnect <b>${escapeHtml(provider)}</b>?`, {
-      parse_mode: "HTML",
-      reply_markup: disconnectKeyboard(provider).reply_markup,
-    });
+    return editScreen(ctx, `Really disconnect <b>${escapeHtml(provider)}</b>?`, disconnectKeyboard(provider));
   });
 
   bot.action(/^connect:([a-z_]+)$/, async (ctx) => {
@@ -568,7 +689,6 @@ export function createBot() {
   });
 
   bot.action(/^disconnect:([a-z]+):yes$/, async (ctx) => {
-    await ctx.answerCbQuery().catch(() => {});
     const provider = (ctx.match?.[1] ?? "").toLowerCase();
     const user = await userFromCtx(ctx);
     if (!user) return ctx.reply("I couldn't identify your Telegram account.");
@@ -578,81 +698,119 @@ export function createBot() {
     await removeConnection(user.telegramUserId, provider);
     await clearPending(user.telegramUserId);
     await logActivity(user.telegramUserId, provider, "disconnected");
-    return ctx.reply(`🗑 ${providerDef(provider)?.displayName ?? provider} disconnected. Use /connect anytime to reconnect.`);
+    return editScreen(
+      ctx,
+      `🗑 ${providerDef(provider)?.displayName ?? provider} disconnected.`,
+      Markup.inlineKeyboard([
+        [Markup.button.callback("🔌 Connect again", `connect:${provider}`), Markup.button.callback("🏠 Home", "nav:home")],
+      ])
+    );
   });
 
   bot.action("github:repos", (ctx) => cmdRepos(ctx, []));
+  bot.action(/^github:repos:(\d+)$/, (ctx) => cmdRepos(ctx, [ctx.match?.[1] ?? "1"]));
   bot.action("github:create_repo", (ctx) =>
-    ctx.reply('➕ Send me: /create_repo <name> [private|public]\nOr just say "create a private repo called my-app".')
-  );
+    ctx.reply('➕ Send: /create_repo &lt;name&gt; [private|public] [description]\nOr say "create a private repo called my-app".', { parse_mode: "HTML" }));
+  bot.action("github:search", (ctx) => ctx.reply("🔍 Send: /search &lt;query&gt;", { parse_mode: "HTML" }));
+  bot.action("github:watching", (ctx) => ctx.reply("👀 Send /watch owner/name to watch a repo, /alerts to see alert rules."));
   bot.action("deploy:vercel", (ctx) => cmdProjects(ctx, []));
-  bot.action("deploy:render", (ctx) => comingSoon(ctx, "Render"));
-  bot.action("infra:cloudflare", (ctx) => comingSoon(ctx, "Cloudflare"));
-  bot.action(/^soon:(.+)$/, async (ctx) =>
-    ctx.reply(
-      "⏳ <b>Cloudflare</b> and <b>Render</b> support are coming soon to Tandem.\n\n" +
-        "We're perfecting GitHub and Vercel first. They're on the roadmap and land in one of the next updates.",
-      { parse_mode: "HTML" }
-    )
-  );
+  bot.action("vercel:deployments", (ctx) => cmdDeployments(ctx, []));
+  bot.action("deploy:render", (ctx) => (providerEnabled("render") ? cmdServices(ctx) : comingSoon(ctx, "Render")));
+  bot.action("infra:cloudflare", (ctx) => (providerEnabled("cloudflare") ? cmdZones(ctx) : comingSoon(ctx, "Cloudflare")));
+  bot.action("ship:workflows", (ctx) => cmdWorkflows(ctx));
+  bot.action("ship:diagnose", (ctx) => cmdRun(ctx, ["diagnose"]));
+  bot.action("ship:morning", (ctx) => cmdRun(ctx, ["morning"]));
+  bot.action("ship:ship_it", (ctx) =>
+    ctx.reply('🚀 Send: /run ship_it &lt;name&gt; [private|public]\nI will show the full plan and ask before creating anything.', { parse_mode: "HTML" }));
+  bot.action(/^soon:(.+)$/, async (ctx) => {
+    const held = PROVIDER_LIST.filter((p) => !providerEnabled(p.name)).map((p) => p.displayName);
+    return editScreen(
+      ctx,
+      `⏳ <b>${held.join(" and ") || "That"}</b> coming soon. GitHub and Vercel work today.`,
+      Markup.inlineKeyboard([[Markup.button.callback("⬅️ Home", "nav:home")]])
+    );
+  });
 
   bot.action("settings:profile", async (ctx) => {
     const user = await userFromCtx(ctx);
-    return ctx.reply(
+    return editScreen(
+      ctx,
       `👤 <b>Profile</b>\n\nName: ${escapeHtml(user?.firstName ?? "—")}\nTelegram: @${escapeHtml(user?.telegramUsername ?? "—")}\nWorkspace: <code>${user?.workspaceId ?? "—"}</code>`,
-      { parse_mode: "HTML" }
+      settingsKeyboard
     );
   });
-
   bot.action("settings:connections", async (ctx) => {
     const user = await userFromCtx(ctx);
     const list = user ? await listConnections(user.telegramUserId) : [];
-    return ctx.reply(
+    return editScreen(
+      ctx,
       list.length
-        ? `🔌 Connected: ${list.map((c) => c.provider).join(", ")}\n\nUse /connections for details or /disconnect to remove one.`
-        : "🔌 Nothing connected yet. Use /connect to add a service."
+        ? `🔌 <b>Connected</b>\n\n${list.map((c) => `${providerDef(c.provider)?.icon ?? "🔌"} ${providerDef(c.provider)?.displayName ?? c.provider}${c.identity ? ` as ${escapeHtml(c.identity)}` : ""}`).join("\n")}\n\n/disconnect to remove one.`
+        : "🔌 Nothing connected yet.",
+      Markup.inlineKeyboard([
+        [Markup.button.callback("🔌 Connect a service", "welcome:connect")],
+        [Markup.button.callback("⬅️ Home", "nav:home")],
+      ])
     );
   });
-
-  bot.action("settings:status", async (ctx) => {
-    const user = await userFromCtx(ctx);
-    const lines = PROVIDER_LIST.map((p) => {
-      const connected = user?.connectedProviders.includes(p.name);
-      return `${connected ? "🟢" : "⚪"} ${p.displayName} — ${connected ? "connected" : "not connected"}`;
-    });
-    return ctx.reply(`<b>📊 Status</b>\n\nBot: 🟢 online\n\n${lines.join("\n")}`, { parse_mode: "HTML" });
-  });
+  bot.action("settings:status", (ctx) => sendStatus(ctx));
+  bot.action("settings:notifications", (ctx) =>
+    ctx.reply("🔔 Notifications and digest are off by default. /notifications on|off and /digest on|off control them. Watched repos also need /watch plus /alerts."));
 
   // ── Reply-keyboard menu buttons ───────────────────────────────────
-  bot.hears("🚀 Create", (ctx) =>
-    ctx.reply("🚀 <b>Create</b>\n\nWhat would you like to create?", {
-      parse_mode: "HTML",
-      reply_markup: githubKeyboard.reply_markup,
-    })
-  );
-  bot.hears("🐙 GitHub", (ctx) =>
-    ctx.reply("🐙 <b>GitHub</b>", { parse_mode: "HTML", reply_markup: githubKeyboard.reply_markup })
-  );
-  bot.hears("☁️ Deployments", (ctx) =>
-    ctx.reply("☁️ <b>Deployments</b>", { parse_mode: "HTML", reply_markup: deploymentsKeyboard.reply_markup })
-  );
-  bot.hears("🌐 Infrastructure", (ctx) =>
-    ctx.reply("🌐 <b>Infrastructure</b>", { parse_mode: "HTML", reply_markup: infraKeyboard.reply_markup })
-  );
+  bot.hears("🐙 GitHub", (ctx) => ctx.reply("🐙 <b>GitHub</b>", { parse_mode: "HTML", reply_markup: githubKeyboard.reply_markup }));
+  bot.hears("▲ Vercel", (ctx) => ctx.reply("▲ <b>Vercel</b>", { parse_mode: "HTML", reply_markup: vercelKeyboard.reply_markup }));
+  bot.hears("🚀 Ship", (ctx) => ctx.reply("🚀 <b>Ship</b>\n\nWorkflows show a full plan and ask first.", { parse_mode: "HTML", reply_markup: shipKeyboard.reply_markup }));
   bot.hears("📊 Activity", (ctx) => cmdActivity(ctx, []));
-  bot.hears("⚙️ Settings", (ctx) =>
-    ctx.reply("⚙️ <b>Settings</b>", { parse_mode: "HTML", reply_markup: settingsKeyboard.reply_markup })
-  );
+  bot.hears("🔌 Connections", async (ctx) => {
+    const user = await userFromCtx(ctx);
+    const list = user ? await listConnections(user.telegramUserId) : [];
+    return ctx.reply(
+      list.length ? `🔌 Connected: ${list.map((c) => c.provider).join(", ")}. /connections for details.` : "🔌 Nothing connected yet. /connect to add one.",
+      { reply_markup: Markup.inlineKeyboard([[Markup.button.callback("🔌 Connect a service", "welcome:connect")]]).reply_markup }
+    );
+  });
+  bot.hears("⚙️ Settings", (ctx) => ctx.reply("⚙️ <b>Settings</b>", { parse_mode: "HTML", reply_markup: settingsKeyboard.reply_markup }));
+  // Old reply keyboards still on phones map to the new screens.
+  bot.hears("🚀 Create", (ctx) => ctx.reply("🐙 <b>GitHub</b>", { parse_mode: "HTML", reply_markup: githubKeyboard.reply_markup }));
+  bot.hears("☁️ Deployments", (ctx) => ctx.reply("▲ <b>Vercel</b>", { parse_mode: "HTML", reply_markup: vercelKeyboard.reply_markup }));
+  bot.hears("🌐 Infrastructure", (ctx) =>
+    providerEnabled("cloudflare") ? cmdZones(ctx) : comingSoon(ctx, "Cloudflare"));
 
   // ── Text: intake (tokens, DNS import) + natural language ──────────
   bot.on("text", async (ctx) => {
     const text = ctx.message.text;
-    if (text.startsWith("/")) return; // commands handled above
     if (MENU_LABELS.has(text)) return; // menu buttons handled above
     const user = await userFromCtx(ctx);
     if (!user) return;
 
+    if (text.startsWith("/")) {
+      // Unknown slash command: suggest closest real commands.
+      const typed = text.slice(1).split(/[\s@]/)[0].toLowerCase().replace(/-/g, "_");
+      const known = botCommands().map((c) => c.command);
+      const close = known
+        .map((c) => ({ c, score: c.startsWith(typed) || typed.startsWith(c) ? 0 : Math.abs(c.length - typed.length) + (c[0] === typed[0] ? 0 : 3) }))
+        .sort((a, b) => a.score - b.score)
+        .slice(0, 3)
+        .map((x) => `/${x.c}`);
+      return ctx.reply(`🤔 I don't know /${escapeHtml(typed)}. Did you mean ${close.join(", ")}? /help lists everything.`, {
+        parse_mode: "HTML",
+      });
+    }
+
     const pending = await getPending(user.telegramUserId);
+
+    // Type-to-confirm (repo/project delete): exact text or cancel.
+    if (pending?.kind === "typeconfirm") {
+      const data = (pending.data ?? {}) as { actionKind?: string; args?: Record<string, unknown>; expected?: string };
+      await clearPending(user.telegramUserId);
+      if (text.trim() !== data.expected) {
+        return ctx.reply("↩️ That did not match exactly, so nothing was deleted. Run the command again if you still want to.");
+      }
+      const ran = await runConfirmAction(String(data.actionKind ?? ""), ctx, data.args ?? {});
+      if (!ran) return ctx.reply("That confirmation is no longer available. Run the command again.");
+      return;
+    }
 
     // Env value intake: value arrives as its own message, deleted at once,
     // then confirmed before it touches Vercel production.
@@ -665,22 +823,12 @@ export function createBot() {
       if (!deleted) {
         return ctx.reply("⚠️ I couldn't delete that message, so I did not save the value. Delete it yourself, rotate the secret if anyone saw it, then run /env set again.");
       }
-      return askConfirm(
-        ctx,
-        `envset:${project}:${key}`,
-        `Set env <code>${escapeHtml(key)}</code> on <b>${escapeHtml(project)}</b> (production)? The value stays hidden.`,
-        "✅ Yes, set it",
-        async () => {
-          await withProvider(ctx, "vercel", "env.set", async (conn) => {
-            const vc = await import("./providers/vercel.js");
-            const vars = await vc.listEnv(conn.token, project);
-            const existing = vars.find((v: { key: string; id: string }) => v.key === key);
-            if (existing) await vc.updateEnv(conn.token, project, existing.id, value);
-            else await vc.setEnv(conn.token, project, key, value);
-            return `✅ Env <code>${escapeHtml(key)}</code> ${existing ? "updated" : "set"} on ${escapeHtml(project)} (production).`;
-          });
-        }
-      );
+      return askConfirmAction(ctx, {
+        kind: "env.set",
+        args: { project, key, value },
+        question: `Set env <code>${escapeHtml(key)}</code> on <b>${escapeHtml(project)}</b> (production)? The value stays hidden.`,
+        yesLabel: "✅ Yes, set it",
+      });
     }
 
     // DNS import: "TYPE name content" lines.
@@ -692,11 +840,12 @@ export function createBot() {
       const zone = pending.kind.slice("dnsimport:".length);
       const lines = text
         .split("\n")
-        .map((l) => l.trim().split(/\s+/))
+        .map((l) => parseArgs(l.trim()))
+        .map((p) => (p.length > 3 ? [p[0], p[1], p.slice(2).join(" ")] : p))
         .filter((p) => p.length >= 3);
       if (!lines.length) {
-        return ctx.reply('Send records one per line: `A app 203.0.113.7` (or /cancel).', {
-          parse_mode: "Markdown",
+        return ctx.reply('Send records one per line: <code>A app 203.0.113.7</code> or <code>TXT @ "v=spf1 ~all"</code> (or /cancel).', {
+          parse_mode: "HTML",
         });
       }
       await clearPending(user.telegramUserId);
@@ -716,7 +865,8 @@ export function createBot() {
         }
       }
       return ctx.reply(
-        `📥 Imported ${ok} record(s) into ${escapeHtml(zone)}.${errors.length ? `\n\nIssues:\n${errors.map((e) => `• ${escapeHtml(e)}`).join("\n")}` : ""}\n\n/dns ${escapeHtml(zone)} to verify.`
+        `📥 Imported ${ok} record(s) into ${escapeHtml(zone)}.${errors.length ? `\n\nIssues:\n${errors.map((e) => `• ${escapeHtml(e)}`).join("\n")}` : ""}\n\n/dns ${escapeHtml(zone)} to verify.`,
+        { parse_mode: "HTML" }
       );
     }
 
@@ -749,12 +899,12 @@ export function createBot() {
         if (tries >= 3) {
           await clearPending(user.telegramUserId);
           return ctx.reply(
-            `❌ ${escapeHtml(result.error ?? "That didn't work.")}\n\nLet's start over — run /connect ${provider} when ready.\n\n⚠️ If you posted a token in this chat, delete that message now.`
+            `❌ ${escapeHtml(result.error ?? "That didn't work.")}\n\nYour token message was deleted and nothing was saved. Run /connect ${provider} when ready.`
           );
         }
         await setPending(user.telegramUserId, { ...pending, tries });
         return ctx.reply(
-          `❌ ${escapeHtml(result.error ?? "That didn't work.")}\n\nSend another token, or /cancel.\n\n⚠️ If you posted a token in this chat, delete that message now.`,
+          `❌ ${escapeHtml(result.error ?? "That didn't work.")}\n\nThat message was deleted. Send another token, or /cancel. Expires in 10 minutes.`,
           { reply_markup: cancelFlowKeyboard().reply_markup }
         );
       }
@@ -765,8 +915,9 @@ export function createBot() {
       return ctx.reply(
         `${def?.icon ?? "🔌"} <b>${def?.displayName ?? provider} connected!</b>\n\n` +
           `Account: ${escapeHtml(result.identity ?? "verified")}\n` +
-          `Your credential is encrypted (AES-256-GCM) in the vault.\n\n` +
-          `⚠️ If your token message is still visible, long-press it → Delete.\n\nWhat next?`,
+          `Token message deleted, credential encrypted in the vault.` +
+          (result.warning ? `\n\n⚠️ ${escapeHtml(result.warning)}` : "") +
+          `\n\nWhat next?`,
         { parse_mode: "HTML", reply_markup: connectDoneKeyboard(provider).reply_markup }
       );
     }
@@ -785,21 +936,21 @@ export function createBot() {
     const parsed = nlpParse(text);
     if (parsed && parsed.confidence === "exact") {
       await ctx.reply(`⚡ <i>${escapeHtml(parsed.echo)}</i>…`, { parse_mode: "HTML" }).catch(() => {});
-      const dispatch: Record<string, (ctx: Context, args: string[]) => Promise<unknown>> = {
+      const dispatch: Record<string, ((ctx: Context, args: string[]) => Promise<unknown>) | undefined> = {
         repos: cmdRepos,
         create_repo: cmdCreateRepo,
         deploy: cmdDeploy,
         deployments: cmdDeployments,
         projects: cmdProjects,
-        zones: (ctx) => comingSoon(ctx, "Cloudflare"),
-        dns: (ctx) => comingSoon(ctx, "Cloudflare"),
-        "dns-add": (ctx) => comingSoon(ctx, "Cloudflare"),
-        purge: (ctx) => comingSoon(ctx, "Cloudflare"),
-        services: (ctx) => comingSoon(ctx, "Render"),
-        restart: (ctx) => comingSoon(ctx, "Render"),
+        zones: (ctx, args) => (providerEnabled("cloudflare") ? cmdZones(ctx) : comingSoon(ctx, "Cloudflare")),
+        dns: (ctx, args) => (providerEnabled("cloudflare") ? cmdDns(ctx, args) : comingSoon(ctx, "Cloudflare")),
+        "dns-add": (ctx, args) => (providerEnabled("cloudflare") ? cmdDnsAdd(ctx, args) : comingSoon(ctx, "Cloudflare")),
+        purge: (ctx, args) => (providerEnabled("cloudflare") ? cmdPurge(ctx, args) : comingSoon(ctx, "Cloudflare")),
+        services: (ctx, args) => (providerEnabled("render") ? cmdServices(ctx) : comingSoon(ctx, "Render")),
+        restart: (ctx, args) => (providerEnabled("render") ? cmdRestart(ctx, args) : comingSoon(ctx, "Render")),
         activity: cmdActivity,
         run: cmdRun,
-        workflows: cmdWorkflows,
+        workflows: (ctx) => cmdWorkflows(ctx),
         search: cmdSearch,
         star: cmdStar,
         unstar: cmdUnstar,
@@ -815,16 +966,24 @@ export function createBot() {
         "project-delete": cmdProjectDelete,
       };
       const fn = dispatch[parsed.command];
+      if (fn && parsed.requiresConfirm) {
+        return void (await askConfirmAction(ctx, {
+          kind: "nlp.dispatch",
+          args: { command: parsed.command, args: parsed.args },
+          question: `${escapeHtml(parsed.echo)}?`,
+          yesLabel: "✅ Yes, do it",
+        }));
+      }
       if (fn) return void (await fn(ctx, parsed.args));
       if (parsed.command === "status") return void (await sendStatus(ctx));
       if (parsed.command === "connect") return void (await startConnect(ctx, parsed.args[0] ?? ""));
       if (parsed.command === "help")
-        return void (await ctx.reply(helpText, { parse_mode: "HTML" }));
+        return void (await ctx.reply(helpText(), { parse_mode: "HTML" }));
       return;
     }
     if (parsed && parsed.confidence === "likely") {
       return ctx.reply(
-        `💬 ${escapeHtml(parsed.echo)}\n\n(Phase 7 understands exact phrasings — try "${escapeHtml(text.slice(0, 30))} …" more literally, or use the slash command.)`,
+        `💬 ${escapeHtml(parsed.echo)}`,
         { parse_mode: "HTML", reply_markup: mainMenuKeyboard.reply_markup }
       );
     }
@@ -836,6 +995,11 @@ export function createBot() {
         `"list my repos". Or tap /help for everything 👇`,
       { parse_mode: "HTML", reply_markup: mainMenuKeyboard.reply_markup }
     );
+  });
+
+  bot.on("message", async (ctx) => {
+    if (ctx.message && "text" in ctx.message) return;
+    return ctx.reply("💬 I work with text and buttons. Try /help or tap a menu button.");
   });
 
   // ── Error handling ────────────────────────────────────────────────
