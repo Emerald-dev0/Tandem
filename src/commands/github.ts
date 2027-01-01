@@ -1,27 +1,132 @@
 /**
- * GitHub commands (Phase 3) — real API calls through the vaulted connection.
+ * GitHub commands — real API calls through the vaulted connection.
+ *
+ * Destructive actions use persisted confirmations (askConfirmAction /
+ * askTypeConfirm from shared.ts): the prompt is only shown after the
+ * connection check inside withProvider and after resolving the target
+ * (PR title, workflow name, current visibility, …), and the confirmed
+ * run re-enters withProvider so it works on any serverless instance.
+ * Confirmation args are JSON-serializable and carry no secrets.
  */
 
 import { Telegraf, Context, Markup } from "telegraf";
 import * as gh from "../providers/github.js";
-import { withProvider, escapeHtml, fmtAgo, askConfirm, formatError, safeHref } from "./shared.js";
-import { config } from "../config.js";
+import {
+  withProvider,
+  escapeHtml,
+  fmtAgo,
+  askConfirmAction,
+  askTypeConfirm,
+  registerConfirmAction,
+  parseArgs,
+  safeHref,
+} from "./shared.js";
 
-function argsOf(ctx: Context): string[] {
+/** Quoted-arg parsing: /commit o/r f.txt "fix the thing" "file content…" */
+export function argsOf(ctx: Context): string[] {
   const text = ctx.message && "text" in ctx.message ? ctx.message.text : "";
-  return text.split(/\s+/).slice(1).filter(Boolean);
+  return parseArgs(text).slice(1);
 }
 
 const REPOS_PER_PAGE = 20;
+
+// ── Pure parsing / rendering helpers (unit-tested) ──────────────────
+
+export interface CreateRepoArgs {
+  name?: string;
+  isPrivate: boolean;
+  description?: string;
+}
+
+/**
+ * Only an explicit public/private token in position 2 is consumed as
+ * visibility; anything else is the start of the description, so
+ * `/create_repo my-app my cool app` keeps its description intact.
+ */
+export function parseCreateRepoArgs(args: string[]): CreateRepoArgs {
+  const [name, second, ...rest] = args;
+  if (!name) return { isPrivate: true };
+  const vis = (second ?? "").toLowerCase();
+  if (vis === "public" || vis === "private") {
+    return { name, isPrivate: vis === "private", description: rest.join(" ") || undefined };
+  }
+  return {
+    name,
+    isPrivate: true,
+    description: [second, ...rest].filter(Boolean).join(" ") || undefined,
+  };
+}
+
+export type WorkflowArgs =
+  | { kind: "list"; full: string }
+  | { kind: "run"; full: string; workflow: string; ref?: string }
+  | { kind: "usage" };
+
+/**
+ * Accept both documented orders:
+ *   /workflow owner/name            /workflow list owner/name
+ *   /workflow owner/name list       /workflow run owner/name <wf> [ref]
+ *   /workflow owner/name run <wf> [ref]
+ * Quote workflow names with spaces: /workflow run o/r "CI Build" main
+ */
+export function parseWorkflowArgs(args: string[]): WorkflowArgs {
+  const [a, b, c, d] = args;
+  if (!a) return { kind: "usage" };
+  if (a === "list" && b) return { kind: "list", full: b };
+  if (a === "run" && b && c) return { kind: "run", full: b, workflow: c, ref: d };
+  if (b === "list") return { kind: "list", full: a };
+  if (b === "run" && c) return { kind: "run", full: a, workflow: c, ref: d };
+  if (!b && a.includes("/")) return { kind: "list", full: a };
+  return { kind: "usage" };
+}
+
+/** GitHub's mergeable:null means "still computing", never "yes". */
+export function mergeableLabel(mergeable: boolean | null | undefined): string {
+  if (mergeable === true) return "yes";
+  if (mergeable === false) return "no (conflicts)";
+  return "unknown (GitHub is still computing it)";
+}
+
+export function checksLabel(checks: gh.CheckSummary | null | undefined): string {
+  if (!checks) return "unknown";
+  if (!checks.total) return "none reported";
+  return `${checks.passed} passed, ${checks.failed} failed, ${checks.pending} pending (of ${checks.total})`;
+}
+
+/** "showing X of Y" when the total is known, honest floor otherwise. */
+function showingNote(shown: number, total: number | null, fetched: number): string {
+  if (total !== null) return shown < total ? `\n\n<i>Showing ${shown} of ${total}.</i>` : "";
+  return `\n\n<i>Showing ${shown} of ${fetched}+.</i>`;
+}
+
+function firstNote(shown: number, cap: number): string {
+  return shown >= cap ? `\n\n<i>Showing the first ${cap}.</i>` : "";
+}
+
+const str = (args: Record<string, unknown>, key: string): string => String(args[key] ?? "");
+const num = (args: Record<string, unknown>, key: string): number => Number(args[key] ?? 0);
+
+// ── Repos ───────────────────────────────────────────────────────────
 
 export async function cmdRepos(ctx: Context, args: string[]) {
   const page = Math.max(1, Number(args[0]) || 1);
   await withProvider(ctx, "github", "repos.list", async (conn) => {
     const { repos, hasNextPage } = await gh.listRepos(conn, page, REPOS_PER_PAGE);
+    const navRow = [
+      ...(page > 1 ? [Markup.button.callback("⬅️ Prev", `repos:page:${page - 1}`)] : []),
+      ...(hasNextPage ? [Markup.button.callback("➡️ Next", `repos:page:${page + 1}`)] : []),
+    ];
+    const extra = navRow.length
+      ? { reply_markup: Markup.inlineKeyboard([navRow]).reply_markup }
+      : undefined;
     if (!repos.length) {
-      return page === 1
-        ? '📂 <b>No repositories found.</b>\n\nCreate one — say <i>"create a private repo called my-app"</i> or use /create_repo my-app.'
-        : `📂 Nothing on page ${page} — that was the end of the list.`;
+      return {
+        text:
+          page === 1
+            ? '📂 <b>No repositories found.</b>\n\nCreate one — say <i>"create a private repo called my-app"</i> or use /create_repo my-app.'
+            : `📂 Nothing on page ${page} — that was the end of the list.`,
+        extra: page > 1 ? extra : undefined,
+      };
     }
     const lines = repos.map(
       (r, i) =>
@@ -34,38 +139,54 @@ export async function cmdRepos(ctx: Context, args: string[]) {
         `📂 <b>Your repositories</b> — page ${page}\n\n` +
         lines.join("\n") +
         `\n\n/repo owner/name for details.${hasNextPage ? "" : " <i>That's everything.</i>"}`,
-      extra: hasNextPage
-        ? {
-            reply_markup: Markup.inlineKeyboard([
-              [Markup.button.callback("➡️ Show more", `repos:page:${page + 1}`)],
-            ]).reply_markup,
-          }
-        : undefined,
+      extra,
     };
   });
 }
 
-export async function cmdCreateRepo(ctx: Context, args: string[]) {
-  const [name, visibility, ...desc] = args;
-  if (!name) {
-    return ctx.reply('Usage: /create_repo <name> [private|public] [description]\nOr say "create a private repo called my-app".');
-  }
-  const doCreate = async () => withProvider(ctx, "github", "repos.create", async (conn) => {
-    const repo = await gh.createRepo(conn, name, {
-      isPrivate: (visibility ?? "private").toLowerCase() !== "public",
-      description: desc.join(" ") || undefined,
+async function createRepoAndReport(ctx: Context, parsed: Required<Pick<CreateRepoArgs, "name">> & CreateRepoArgs) {
+  await withProvider(ctx, "github", "repos.create", async (conn) => {
+    const repo = await gh.createRepo(conn, parsed.name, {
+      isPrivate: parsed.isPrivate,
+      description: parsed.description,
       autoInit: true,
     });
     return (
       `✅ <b>Repository created</b>\n\n` +
       `📂 <a href="${safeHref(repo.url)}">${escapeHtml(repo.fullName)}</a> (${repo.private ? "private" : "public"})\n\n` +
-      `Next: /create-project ${escapeHtml(name)} ${escapeHtml(repo.fullName)} then /deploy ${escapeHtml(name)}`
+      `Next: /create-project ${escapeHtml(parsed.name)} ${escapeHtml(repo.fullName)} then /deploy ${escapeHtml(parsed.name)}`
     );
   });
-  if ((visibility ?? "private").toLowerCase() === "public") {
-    return askConfirm(ctx, `repocreate:${name}`, `Create <b>PUBLIC</b> repo <b>${escapeHtml(name)}</b>? Anyone on the internet can see it.`, "🌐 Yes, make it public", doCreate);
+}
+
+export async function cmdCreateRepo(ctx: Context, args: string[]) {
+  const parsed = parseCreateRepoArgs(args);
+  if (!parsed.name) {
+    return ctx.reply(
+      'Usage: /create_repo <name> [private|public] [description…]\n' +
+        'Visibility defaults to private; quote a description with spaces if you like.\n' +
+        'Or say "create a private repo called my-app".'
+    );
   }
-  return doCreate();
+  const name = parsed.name;
+  if (parsed.isPrivate) return createRepoAndReport(ctx, { ...parsed, name });
+  // Public: connection check first (inside withProvider), then confirm.
+  await withProvider(
+    ctx,
+    "github",
+    "repos.create",
+    async () => {
+      await askConfirmAction(ctx, {
+        kind: "gh.create_repo",
+        args: { name, isPrivate: false, description: parsed.description ?? null },
+        question:
+          `Create <b>PUBLIC</b> repo <b>${escapeHtml(name)}</b>? Anyone on the internet can see it.` +
+          (parsed.description ? `\nDescription: ${escapeHtml(parsed.description)}` : ""),
+        yesLabel: "🌐 Yes, make it public",
+      });
+    },
+    { logActivity: false }
+  );
 }
 
 export async function cmdRepo(ctx: Context, args: string[]) {
@@ -73,12 +194,13 @@ export async function cmdRepo(ctx: Context, args: string[]) {
   if (!full) return ctx.reply("Usage: /repo owner/name");
   await withProvider(ctx, "github", "repos.get", async (conn) => {
     const r = await gh.getRepo(conn, full);
+    const f = escapeHtml(r.fullName);
     return (
-      `📂 <b><a href="${safeHref(r.url)}">${escapeHtml(r.fullName)}</a></b>\n\n` +
+      `📂 <b><a href="${safeHref(r.url)}">${f}</a></b>\n\n` +
       `${r.description ? `${escapeHtml(r.description)}\n\n` : ""}` +
       `${r.private ? "🔒 private" : "🌐 public"} · ${escapeHtml(r.language ?? "—")} · ⭐ ${r.stars} · 🐞 ${r.openIssues} open issues\n` +
       `Default branch: <code>${escapeHtml(r.defaultBranch)}</code>\n\n` +
-      `/branches · /prs · /issues · /runs`
+      `/branches ${f} · /prs ${f} · /issues ${f} · /runs ${f}`
     );
   });
 }
@@ -88,35 +210,69 @@ export async function cmdFile(ctx: Context, args: string[]) {
   if (!full || !path) return ctx.reply("Usage: /file owner/name <path> [branch]");
   await withProvider(ctx, "github", "files.get", async (conn) => {
     const f = await gh.getFile(conn, full, path, ref);
+    if (f.binary) {
+      return `📄 <b>${escapeHtml(f.path)}</b> (${f.size} bytes)\n\nBinary file — Tandem can't show its contents here.`;
+    }
+    const shown = f.text.slice(0, 2800);
+    const truncated = f.truncated || f.text.length > shown.length;
     return (
       `📄 <b>${escapeHtml(f.path)}</b> (${f.size} bytes)\n\n` +
-      `<pre>${escapeHtml(f.text.slice(0, 2800))}</pre>\n\n` +
-      `sha: <code>${f.sha.slice(0, 8)}</code> — use /commit to change it.`
+      `<pre>${escapeHtml(shown)}</pre>\n\n` +
+      (truncated ? `<i>Truncated — showing the first ${shown.length} characters.</i>\n` : "") +
+      `sha: <code>${escapeHtml(String(f.sha).slice(0, 8))}</code> — use /commit to change it.`
     );
   });
 }
 
 export async function cmdCommit(ctx: Context, args: string[]) {
-  const [full, path, message, ...content] = args;
-  if (!full || !path || !message || !content.length) {
-    return ctx.reply('Usage: /commit owner/name <path> <message> <content…>\n(For multi-line files, use the repo file flow in Phase 3.5.)');
+  const [full, path, message, ...contentParts] = args;
+  const content = contentParts.join(" ");
+  if (!full || !path || !message || !content) {
+    return ctx.reply(
+      "Usage: /commit owner/name <path> \"<message>\" \"<content>\"\n" +
+        'Quote the message and content so spaces survive, e.g.\n' +
+        '/commit octo/app README.md "update the readme" "# Hello world"\n' +
+        "Existing files are updated; new paths are created."
+    );
   }
-  return askConfirm(ctx, `commit:${full}:${path}`, `Commit to <code>${escapeHtml(path)}</code> in <b>${escapeHtml(full)}</b>?`, "✅ Yes, commit", async () => {
-    await withProvider(ctx, "github", "files.commit", async (conn) => {
-      const r = await gh.commitFile(conn, full, path, content.join(" "), message);
-      return `✅ Committed to <code>${escapeHtml(path)}</code>\n${r.htmlUrl ? `<a href="${safeHref(r.htmlUrl)}">view commit</a>` : `sha <code>${(r.commitSha ?? "").slice(0, 8)}</code>`}`;
-    });
-  });
+  await withProvider(
+    ctx,
+    "github",
+    "files.commit",
+    async (conn) => {
+      // Resolve create-vs-overwrite before asking, so the prompt is honest.
+      let exists = true;
+      try {
+        await gh.getFile(conn, full, path);
+      } catch (err) {
+        if ((err as { status?: number })?.status === 404) exists = false;
+        else throw err;
+      }
+      await askConfirmAction(ctx, {
+        kind: "gh.commit",
+        args: { full, path, message, content },
+        question:
+          `${exists ? "Overwrite" : "Create"} <code>${escapeHtml(path)}</code> in <b>${escapeHtml(full)}</b>?\n` +
+          `Message: ${escapeHtml(message.slice(0, 200))}\n` +
+          `Content: ${content.length} character(s).`,
+        yesLabel: "✅ Yes, commit",
+      });
+    },
+    { logActivity: false }
+  );
 }
 
 export async function cmdBranches(ctx: Context, args: string[]) {
   const [full] = args;
   if (!full) return ctx.reply("Usage: /branches owner/name");
   await withProvider(ctx, "github", "branches.list", async (conn) => {
-    const branches = await gh.listBranches(conn, full);
-    return `🌿 <b>Branches</b> — ${escapeHtml(full)}\n\n${branches
-      .map((b) => `• <code>${escapeHtml(b.name)}</code>${b.protected ? " 🔒" : ""}`)
-      .join("\n")}`;
+    const { branches, total, fetched } = await gh.listBranches(conn, full);
+    if (!branches.length) return `🌿 <b>Branches</b> — ${escapeHtml(full)}\n\nNone found.`;
+    return (
+      `🌿 <b>Branches</b> — ${escapeHtml(full)}\n\n${branches
+        .map((b) => `• <code>${escapeHtml(b.name)}</code>${b.protected ? " 🔒" : ""}`)
+        .join("\n")}` + showingNote(branches.length, total, fetched)
+    );
   });
 }
 
@@ -124,23 +280,27 @@ export async function cmdBranch(ctx: Context, args: string[]) {
   const [full, name, from] = args;
   if (!full || !name) return ctx.reply("Usage: /branch owner/name <new-branch> [from-branch]");
   await withProvider(ctx, "github", "branches.create", async (conn) => {
-    const b = await gh.createBranch(conn, full, name, from ?? "main");
+    const b = await gh.createBranch(conn, full, name, from);
     return `🌿 Created <code>${escapeHtml(b.name)}</code> from <code>${escapeHtml(b.from)}</code>`;
   });
 }
+
+// ── Pull requests ───────────────────────────────────────────────────
 
 export async function cmdPrs(ctx: Context, args: string[]) {
   const [full, state] = args;
   if (!full) return ctx.reply("Usage: /prs owner/name [open|closed|all]");
   await withProvider(ctx, "github", "prs.list", async (conn) => {
-    const prs = await gh.listPRs(conn, full, (state as any) ?? "open");
+    const prs = await gh.listPRs(conn, full, (state as "open" | "closed" | "all") ?? "open");
     if (!prs.length) return "🈳 No pull requests.";
-    return `🔀 <b>Pull requests</b> — ${escapeHtml(full)}\n\n${prs
-      .map(
-        (p) =>
-          `${p.draft ? "📝" : "🔀"} #${p.number} <a href="${safeHref(p.url)}">${escapeHtml(p.title)}</a> <code>${escapeHtml(p.head)}→${escapeHtml(p.base)}</code> [${p.state}]`
-      )
-      .join("\n")}`;
+    return (
+      `🔀 <b>Pull requests</b> — ${escapeHtml(full)}\n\n${prs
+        .map(
+          (p) =>
+            `${p.draft ? "📝" : "🔀"} #${p.number} <a href="${safeHref(p.url)}">${escapeHtml(p.title)}</a> <code>${escapeHtml(p.head)}→${escapeHtml(p.base)}</code> [${escapeHtml(p.state)}]`
+        )
+        .join("\n")}` + firstNote(prs.length, 10)
+    );
   });
 }
 
@@ -156,11 +316,12 @@ export async function cmdPr(ctx: Context, args: string[]) {
     return withProvider(ctx, "github", "prs.get", async (conn) => {
       const p = await gh.getPR(conn, full, Number(a));
       return (
-        `🔀 <b>PR #${p.number}</b> [${escapeHtml(p.state)}${p.draft ? " · draft" : ""}]\n` +
+        `🔀 <b>PR #${p.number}</b> [${escapeHtml(p.state)}${p.merged ? " · merged" : ""}${p.draft ? " · draft" : ""}]\n` +
         `<a href="${safeHref(p.url)}">${escapeHtml(p.title)}</a>\n\n` +
         `${p.body ? `${escapeHtml(p.body)}\n\n` : ""}` +
         `<code>${escapeHtml(p.head)} → ${escapeHtml(p.base)}</code> · ${p.changedFiles} file(s) · by @${escapeHtml(p.author)}\n` +
-        `Mergeable: ${p.mergeable === false ? "no (conflicts)" : "yes"}\n\n` +
+        `Mergeable: ${mergeableLabel(p.mergeable)}${p.mergeableState ? ` (${escapeHtml(p.mergeableState)})` : ""}\n` +
+        `Checks: ${checksLabel(p.checks)}\n\n` +
         `/pr comment ${escapeHtml(full)} ${p.number} <text> · /pr merge ${escapeHtml(full)} ${p.number}`
       );
     });
@@ -168,31 +329,62 @@ export async function cmdPr(ctx: Context, args: string[]) {
   if (sub === "comment" && full && a && rest.length) {
     return withProvider(ctx, "github", "prs.comment", async (conn) => {
       const c = await gh.commentPR(conn, full, Number(a), rest.join(" "));
-      return `💬 Commented on PR #${a}${c.url ? ` — <a href="${safeHref(c.url)}">view</a>` : ""}`;
+      return `💬 Commented on PR #${escapeHtml(a)}${c.url ? ` — <a href="${safeHref(c.url)}">view</a>` : ""}`;
     });
   }
   if ((sub === "close" || sub === "reopen") && full && a) {
-    const doIt = async () => withProvider(ctx, "github", `prs.${sub}`, async (conn) => {
-      await gh.setPRState(conn, full, Number(a), sub === "close" ? "closed" : "open");
-      return sub === "close" ? `✅ PR #${a} closed.` : `✅ PR #${a} reopened.`;
-    });
-    if (sub === "close")
-      return askConfirm(ctx, `prclose:${full}:${a}`, `Close PR #${escapeHtml(a)} in <b>${escapeHtml(full)}</b> without merging?`, "✅ Yes, close it", doIt);
-    return doIt();
+    if (sub === "reopen") {
+      return withProvider(ctx, "github", "prs.reopen", async (conn) => {
+        await gh.setPRState(conn, full, Number(a), "open");
+        return `✅ PR #${escapeHtml(a)} reopened.`;
+      });
+    }
+    return withProvider(
+      ctx,
+      "github",
+      "prs.close",
+      async (conn) => {
+        const p = await gh.getPR(conn, full, Number(a));
+        if (p.state !== "open") {
+          await ctx.reply(`PR #${p.number} in <b>${escapeHtml(full)}</b> is already ${escapeHtml(p.state)}.`, { parse_mode: "HTML" });
+          return;
+        }
+        await askConfirmAction(ctx, {
+          kind: "gh.pr_close",
+          args: { full, number: p.number },
+          question: `Close PR #${p.number} "<b>${escapeHtml(p.title)}</b>" in <b>${escapeHtml(full)}</b> without merging?`,
+          yesLabel: "✅ Yes, close it",
+        });
+      },
+      { logActivity: false }
+    );
   }
   if (sub === "merge" && full && a) {
-    const key = `prmerge:${full.replace(/\W/g, "")}:${a}`;
-    return askConfirm(
+    return withProvider(
       ctx,
-      key,
-      `Merge PR #${a} in <b>${escapeHtml(full)}</b> (squash)?`,
-      `🔀 Yes, merge #${a}`,
-      async () => {
-        await withProvider(ctx, "github", "prs.merge", async (conn) => {
-          const r = await gh.mergePR(conn, full, Number(a), "squash");
-          return r.merged ? `✅ PR #${a} merged (${(r.sha ?? "").slice(0, 8)})` : `Couldn't merge: ${escapeHtml(r.message ?? "")}`;
+      "github",
+      "prs.merge",
+      async (conn) => {
+        const p = await gh.getPR(conn, full, Number(a));
+        if (p.merged || p.state !== "open") {
+          await ctx.reply(
+            `PR #${p.number} in <b>${escapeHtml(full)}</b> is already ${p.merged ? "merged" : escapeHtml(p.state)} — nothing to merge.`,
+            { parse_mode: "HTML" }
+          );
+          return;
+        }
+        await askConfirmAction(ctx, {
+          kind: "gh.pr_merge",
+          args: { full, number: p.number },
+          question:
+            `Merge PR #${p.number} "<b>${escapeHtml(p.title)}</b>" in <b>${escapeHtml(full)}</b> (squash)?\n` +
+            `<code>${escapeHtml(p.head)} → ${escapeHtml(p.base)}</code>${p.draft ? " · 📝 draft" : ""}\n` +
+            `Mergeable: ${mergeableLabel(p.mergeable)}${p.mergeableState ? ` (${escapeHtml(p.mergeableState)})` : ""}\n` +
+            `Checks: ${checksLabel(p.checks)}`,
+          yesLabel: `🔀 Yes, merge #${p.number}`,
         });
-      }
+      },
+      { logActivity: false }
     );
   }
   return ctx.reply(
@@ -202,15 +394,25 @@ export async function cmdPr(ctx: Context, args: string[]) {
   );
 }
 
+// ── Issues ──────────────────────────────────────────────────────────
+
 export async function cmdIssues(ctx: Context, args: string[]) {
   const [full, state] = args;
   if (!full) return ctx.reply("Usage: /issues owner/name [open|closed|all]");
   await withProvider(ctx, "github", "issues.list", async (conn) => {
-    const issues = await gh.listIssues(conn, full, (state as any) ?? "open");
+    const { issues, total } = await gh.listIssues(conn, full, (state as "open" | "closed" | "all") ?? "open");
     if (!issues.length) return "🈳 No issues.";
-    return `🐞 <b>Issues</b> — ${escapeHtml(full)}\n\n${issues
-      .map((i) => `${i.state === "open" ? "🟢" : "🟣"} #${i.number} <a href="${safeHref(i.url)}">${escapeHtml(i.title)}</a>${i.labels.length ? ` [${i.labels.map(escapeHtml).join(", ")}]` : ""}`)
-      .join("\n")}`;
+    const note =
+      total !== null
+        ? issues.length < total
+          ? `\n\n<i>Showing ${issues.length} of ${total} issues.</i>`
+          : ""
+        : `\n\n<i>Showing the first ${issues.length} issues; more exist.</i>`;
+    return (
+      `🐞 <b>Issues</b> — ${escapeHtml(full)}\n\n${issues
+        .map((i) => `${i.state === "open" ? "🟢" : "🟣"} #${i.number} <a href="${safeHref(i.url)}">${escapeHtml(i.title)}</a>${i.labels.length ? ` [${i.labels.map(escapeHtml).join(", ")}]` : ""}`)
+        .join("\n")}` + note
+    );
   });
 }
 
@@ -239,23 +441,41 @@ export async function cmdIssue(ctx: Context, args: string[]) {
   if (sub === "comment" && full && a && rest.length) {
     return withProvider(ctx, "github", "issues.comment", async (conn) => {
       const c = await gh.commentIssue(conn, full, Number(a), rest.join(" "));
-      return `💬 Commented on issue #${a}${c.url ? ` — <a href="${safeHref(c.url)}">view</a>` : ""}`;
+      return `💬 Commented on issue #${escapeHtml(a)}${c.url ? ` — <a href="${safeHref(c.url)}">view</a>` : ""}`;
     });
   }
   if (sub === "label" && full && a && rest.length) {
     return withProvider(ctx, "github", "issues.label", async (conn) => {
       await gh.labelIssue(conn, full, Number(a), rest);
-      return `🏷 Labeled issue #${a}: ${rest.map(escapeHtml).join(", ")}`;
+      return `🏷 Labeled issue #${escapeHtml(a)}: ${rest.map(escapeHtml).join(", ")}`;
     });
   }
   if ((sub === "close" || sub === "reopen") && full && a) {
-    const doIt = async () => withProvider(ctx, "github", `issues.${sub}`, async (conn) => {
-      await gh.setIssueState(conn, full, Number(a), sub === "close" ? "closed" : "open");
-      return sub === "close" ? `✅ Issue #${a} closed.` : `✅ Issue #${a} reopened.`;
-    });
-    if (sub === "close")
-      return askConfirm(ctx, `issueclose:${full}:${a}`, `Close issue #${escapeHtml(a)} in <b>${escapeHtml(full)}</b>?`, "✅ Yes, close it", doIt);
-    return doIt();
+    if (sub === "reopen") {
+      return withProvider(ctx, "github", "issues.reopen", async (conn) => {
+        await gh.setIssueState(conn, full, Number(a), "open");
+        return `✅ Issue #${escapeHtml(a)} reopened.`;
+      });
+    }
+    return withProvider(
+      ctx,
+      "github",
+      "issues.close",
+      async (conn) => {
+        const i = await gh.getIssue(conn, full, Number(a));
+        if (i.state !== "open") {
+          await ctx.reply(`Issue #${i.number} in <b>${escapeHtml(full)}</b> is already ${escapeHtml(i.state)}.`, { parse_mode: "HTML" });
+          return;
+        }
+        await askConfirmAction(ctx, {
+          kind: "gh.issue_close",
+          args: { full, number: i.number },
+          question: `Close issue #${i.number} "<b>${escapeHtml(i.title)}</b>" in <b>${escapeHtml(full)}</b>?`,
+          yesLabel: "✅ Yes, close it",
+        });
+      },
+      { logActivity: false }
+    );
   }
   return ctx.reply(
     "Usage:\n" +
@@ -265,46 +485,75 @@ export async function cmdIssue(ctx: Context, args: string[]) {
   );
 }
 
+// ── Releases / Actions ──────────────────────────────────────────────
+
 export async function cmdReleases(ctx: Context, args: string[]) {
   const [full] = args;
   if (!full) return ctx.reply("Usage: /releases owner/name");
   await withProvider(ctx, "github", "releases.list", async (conn) => {
     const rs = await gh.listReleases(conn, full);
     if (!rs.length) return "🈳 No releases.";
-    return `🏷 <b>Releases</b> — ${escapeHtml(full)}\n\n${rs
-      .map((r: { url: string; tag: string; name?: string; publishedAt?: string }) => `🏷 <a href="${safeHref(r.url)}">${escapeHtml(r.tag)}</a> ${escapeHtml(r.name ?? "")} <i>${fmtAgo(r.publishedAt)}</i>`)
-      .join("\n")}`;
+    return (
+      `🏷 <b>Releases</b> — ${escapeHtml(full)}\n\n${rs
+        .map((r) => `🏷 <a href="${safeHref(r.url)}">${escapeHtml(r.tag)}</a> ${escapeHtml(r.name ?? "")} <i>${fmtAgo(r.publishedAt)}</i>`)
+        .join("\n")}` + firstNote(rs.length, 10)
+    );
   });
 }
 
 export async function cmdRelease(ctx: Context, args: string[]) {
   const [full, tag, ...rest] = args;
   if (!full || !tag) return ctx.reply("Usage: /release owner/name <tag> [notes…]");
-  return askConfirm(ctx, `release:${full}:${tag}`, `Publish release <b>${escapeHtml(tag)}</b> on <b>${escapeHtml(full)}</b>?`, "🏷 Yes, publish", async () => {
-    await withProvider(ctx, "github", "releases.create", async (conn) => {
-      const r = await gh.createRelease(conn, full, tag, tag, rest.join(" ") || undefined);
-      return `✅ Release ${escapeHtml(r.tag)}: <a href="${safeHref(r.url)}">view</a>`;
-    });
-  });
+  const notes = rest.join(" ") || null;
+  await withProvider(
+    ctx,
+    "github",
+    "releases.create",
+    async (conn) => {
+      const repo = await gh.getRepo(conn, full);
+      await askConfirmAction(ctx, {
+        kind: "gh.release",
+        args: { full: repo.fullName, tag, notes },
+        question:
+          `Publish release <b>${escapeHtml(tag)}</b> on <b>${escapeHtml(repo.fullName)}</b> ` +
+          `(default branch <code>${escapeHtml(repo.defaultBranch)}</code>)?` +
+          (notes ? `\nNotes: ${escapeHtml(notes.slice(0, 200))}` : "\nRelease notes will be auto-generated."),
+        yesLabel: "🏷 Yes, publish",
+      });
+    },
+    { logActivity: false }
+  );
 }
 
 export async function cmdRuns(ctx: Context, args: string[]) {
   const [sub, full, id] = args;
-  if (sub === "cancel" && full && id) {
-    return askConfirm(ctx, `runcancel:${full}:${id}`, `Cancel workflow run ${escapeHtml(id)} in <b>${escapeHtml(full)}</b>?`, "🚫 Yes, cancel it", async () => {
-      await withProvider(ctx, "github", "runs.cancel", async (conn) => {
-        await gh.cancelRun(conn, full, Number(id));
-        return `🚫 Run ${id} is being cancelled.`;
-      });
-    });
-  }
-  if (sub === "rerun" && full && id) {
-    return askConfirm(ctx, `runrerun:${full}:${id}`, `Re-run workflow run ${escapeHtml(id)} in <b>${escapeHtml(full)}</b>? It may repeat deployments or other side effects.`, "🔁 Yes, re-run", async () => {
-      await withProvider(ctx, "github", "runs.rerun", async (conn) => {
-        await gh.rerunRun(conn, full, Number(id));
-        return `🔁 Run ${id} re-queued. Check /runs ${escapeHtml(full)} shortly.`;
-      });
-    });
+  if ((sub === "cancel" || sub === "rerun") && full && id) {
+    const kind = sub === "cancel" ? "gh.run_cancel" : "gh.run_rerun";
+    return withProvider(
+      ctx,
+      "github",
+      `runs.${sub}`,
+      async (conn) => {
+        const run = await gh.getRun(conn, full, Number(id));
+        if (sub === "cancel" && run.status === "completed") {
+          await ctx.reply(
+            `Run ${run.id} ("${escapeHtml(run.name)}") in <b>${escapeHtml(full)}</b> already completed (${escapeHtml(run.conclusion ?? "done")}) — nothing to cancel.`,
+            { parse_mode: "HTML" }
+          );
+          return;
+        }
+        await askConfirmAction(ctx, {
+          kind,
+          args: { full, runId: run.id },
+          question:
+            sub === "cancel"
+              ? `Cancel workflow run ${run.id} "<b>${escapeHtml(run.name)}</b>" (${escapeHtml(run.status)}) in <b>${escapeHtml(full)}</b>?`
+              : `Re-run workflow run ${run.id} "<b>${escapeHtml(run.name)}</b>" in <b>${escapeHtml(full)}</b>? It may repeat deployments or other side effects.`,
+          yesLabel: sub === "cancel" ? "🚫 Yes, cancel it" : "🔁 Yes, re-run",
+        });
+      },
+      { logActivity: false }
+    );
   }
   const repo = sub && !id ? sub : full;
   if (!repo) return ctx.reply("Usage:\n/runs owner/name\n/runs cancel owner/name <run-id>\n/runs rerun owner/name <run-id>");
@@ -312,29 +561,51 @@ export async function cmdRuns(ctx: Context, args: string[]) {
     const runs = await gh.listRuns(conn, repo);
     if (!runs.length) return "🈳 No workflow runs.";
     const icon = (c?: string | null) => (c === "success" ? "✅" : c === "failure" ? "❌" : c === "cancelled" ? "🚫" : "🔄");
-    return `⚙️ <b>Workflow runs</b> — ${escapeHtml(repo)}\n\n${runs
-      .map((r: { conclusion?: string | null; status?: string; url: string; name: string; branch?: string | null; createdAt: string; id?: number }) => `${icon(r.conclusion ?? r.status)} <a href="${safeHref(r.url)}">${escapeHtml(r.name)}</a> — ${escapeHtml(r.branch ?? "")} <i>${fmtAgo(r.createdAt)}</i> <code>${r.id ?? ""}</code>`)
-      .join("\n")}`;
+    return (
+      `⚙️ <b>Workflow runs</b> — ${escapeHtml(repo)}\n\n${runs
+        .map((r: { conclusion?: string | null; status?: string; url: string; name: string; branch?: string | null; createdAt: string; id?: number }) => `${icon(r.conclusion ?? r.status)} <a href="${safeHref(r.url)}">${escapeHtml(r.name)}</a> — ${escapeHtml(r.branch ?? "")} <i>${fmtAgo(r.createdAt)}</i> <code>${r.id ?? ""}</code>`)
+        .join("\n")}` + firstNote(runs.length, 8)
+    );
   });
 }
 
 export async function cmdWorkflow(ctx: Context, args: string[]) {
-  const [sub, full, wf, ref] = args;
-  if (sub === "run" && full && wf) {
-    return askConfirm(ctx, `wf:${full}:${wf}`, `Trigger workflow <code>${escapeHtml(wf)}</code> in <b>${escapeHtml(full)}</b> on <code>${escapeHtml(ref ?? "main")}</code>?`, "🚀 Yes, trigger it", async () => {
-      await withProvider(ctx, "github", "runs.trigger", async (conn) => {
-        const r = await gh.triggerWorkflow(conn, full, wf, ref ?? "main");
-        return `🚀 Workflow <code>${escapeHtml(r.workflow)}</code> dispatched on <code>${escapeHtml(r.ref)}</code>.\nCheck /runs ${escapeHtml(full)} in a moment.`;
-      });
-    });
+  const parsed = parseWorkflowArgs(args);
+  if (parsed.kind === "usage") {
+    return ctx.reply(
+      "Usage:\n/workflow owner/name — list workflows\n" +
+        "/workflow run owner/name <workflow-name-or-file> [ref]\n" +
+        'Quote names with spaces: /workflow run owner/name "CI Build" main'
+    );
   }
-  if (!full) return ctx.reply("Usage:\n/workflow owner/name — list workflows\n/workflow run owner/name <workflow-file-or-name> [ref]");
+  if (parsed.kind === "run") {
+    const { full, workflow } = parsed;
+    return withProvider(
+      ctx,
+      "github",
+      "runs.trigger",
+      async (conn) => {
+        // Resolve name → dispatchable id/filename before confirming, and
+        // default the ref to the repo's default branch (not assumed main).
+        const resolved = await gh.resolveWorkflow(conn, full, workflow);
+        const ref = parsed.ref ?? (await gh.getRepo(conn, full)).defaultBranch;
+        await askConfirmAction(ctx, {
+          kind: "gh.workflow_run",
+          args: { full, dispatchRef: resolved.dispatchRef, label: resolved.label, ref },
+          question: `Trigger workflow <b>${escapeHtml(resolved.label)}</b> in <b>${escapeHtml(full)}</b> on <code>${escapeHtml(ref)}</code>?`,
+          yesLabel: "🚀 Yes, trigger it",
+        });
+      },
+      { logActivity: false }
+    );
+  }
+  const { full } = parsed;
   return withProvider(ctx, "github", "runs.workflows", async (conn) => {
     const wfs = await gh.listWorkflows(conn, full);
     if (!wfs.length) return "🈳 No workflows in this repo.";
     return `⚙️ <b>Workflows</b> — ${escapeHtml(full)}\n\n${wfs
-      .map((w: { state: string; name: string; path: string }) => `${w.state === "active" ? "🟢" : "⏸"} ${escapeHtml(w.name)} <code>${escapeHtml(w.path)}</code>`)
-      .join("\n")}\n\n/workflow run ${escapeHtml(full)} <name>`;
+      .map((w) => `${w.state === "active" ? "🟢" : "⏸"} ${escapeHtml(w.name)} <code>${escapeHtml(w.path)}</code>`)
+      .join("\n")}\n\n/workflow run ${escapeHtml(full)} <name-or-file>`;
   });
 }
 
@@ -342,14 +613,17 @@ export async function cmdCollaborators(ctx: Context, args: string[]) {
   const [full] = args;
   if (!full) return ctx.reply("Usage: /collaborators owner/name");
   await withProvider(ctx, "github", "collaborators.list", async (conn) => {
-    const users = await gh.listCollaborators(conn, full);
-    return `👥 <b>Collaborators</b> — ${escapeHtml(full)}\n\n${users
-      .map((u) => `• @${escapeHtml(u.login)} (${escapeHtml(u.role)})`)
-      .join("\n")}`;
+    const { collaborators, total, fetched } = await gh.listCollaborators(conn, full);
+    if (!collaborators.length) return `👥 <b>Collaborators</b> — ${escapeHtml(full)}\n\nNone found.`;
+    return (
+      `👥 <b>Collaborators</b> — ${escapeHtml(full)}\n\n${collaborators
+        .map((u) => `• @${escapeHtml(u.login)} (${escapeHtml(u.role)})`)
+        .join("\n")}` + showingNote(collaborators.length, total, fetched)
+    );
   });
 }
 
-// ── Website-parity commands ────────────────────────────────────────
+// ── Search / star / fork / commits ──────────────────────────────────
 
 export async function cmdSearch(ctx: Context, args: string[]) {
   const q = args.join(" ").trim();
@@ -360,15 +634,19 @@ export async function cmdSearch(ctx: Context, args: string[]) {
       gh.searchIssues(conn, q, 5),
     ]);
     const repoLines = repos.map(
-      (r: { fullName: string; url: string; stars: number; description?: string }) =>
+      (r) =>
         `⭐ ${r.stars} <a href="${safeHref(r.url)}">${escapeHtml(r.fullName)}</a>${r.description ? ` — ${escapeHtml(r.description.slice(0, 40))}` : ""}`
     );
     const issueLines = issues.map(
-      (i: { number: number; title: string; url: string; state: string; repo: string; isPR: boolean }) =>
+      (i) =>
         `${i.isPR ? "🔀" : "🐞"} <a href="${safeHref(i.url)}">${escapeHtml(i.repo)}#${i.number}</a> ${escapeHtml(i.title.slice(0, 45))} [${escapeHtml(i.state)}]`
     );
     if (!repoLines.length && !issueLines.length) return `🔍 Nothing found for "${escapeHtml(q)}".`;
-    return `🔍 <b>Results for "${escapeHtml(q)}"</b>\n\n${repoLines.length ? `Repositories:\n${repoLines.join("\n")}\n` : ""}${issueLines.length ? `\nIssues & PRs:\n${issueLines.join("\n")}` : ""}`;
+    const capped = repos.length >= 5 || issues.length >= 5;
+    return (
+      `🔍 <b>Results for "${escapeHtml(q)}"</b>\n\n${repoLines.length ? `Repositories:\n${repoLines.join("\n")}\n` : ""}${issueLines.length ? `\nIssues & PRs:\n${issueLines.join("\n")}` : ""}` +
+      (capped ? "\n\n<i>Showing the first 5 of each; refine the query for more.</i>" : "")
+    );
   });
 }
 
@@ -409,10 +687,11 @@ export async function cmdCommits(ctx: Context, args: string[]) {
       `🧾 <b>Recent commits</b> — ${escapeHtml(full)}${ref ? ` (${escapeHtml(ref)})` : ""}\n\n` +
       commits
         .map(
-          (c: { sha: string; message: string; author: string; date?: string; url: string }) =>
+          (c) =>
             `<code>${escapeHtml(c.sha)}</code> <a href="${safeHref(c.url)}">${escapeHtml(c.message.slice(0, 55))}</a>\n   ${escapeHtml(c.author)} <i>${fmtAgo(c.date)}</i>`
         )
         .join("\n") +
+      firstNote(commits.length, 10) +
       `\n\n/commit-info ${escapeHtml(full)} <sha> for the diff summary.`
     );
   });
@@ -429,13 +708,18 @@ export async function cmdCommitInfo(ctx: Context, args: string[]) {
       `${escapeHtml(c.author)} <i>${fmtAgo(c.date)}</i> · +${c.stats.additions} −${c.stats.deletions}\n\n` +
       c.files
         .map(
-          (f: { name: string; additions: number; deletions: number; status: string }) =>
+          (f) =>
             `<code>${escapeHtml(f.status[0] ?? "M")}</code> ${escapeHtml(f.name)} <i>+${f.additions} −${f.deletions}</i>`
         )
-        .join("\n")
+        .join("\n") +
+      (c.filesTotal > c.files.length
+        ? `\n\n<i>Showing ${c.files.length} of ${c.filesTotal} changed files.</i>`
+        : "")
     );
   });
 }
+
+// ── Repo edit / delete ──────────────────────────────────────────────
 
 export async function cmdRepoEdit(ctx: Context, args: string[]) {
   const [full, what, ...rest] = args;
@@ -445,24 +729,54 @@ export async function cmdRepoEdit(ctx: Context, args: string[]) {
     );
   }
   if (what === "desc") {
-    return withProvider(ctx, "github", "repos.edit", async (conn) => {
-      const r = await gh.updateRepo(conn, full, { description: rest.join(" ") });
-      return `✅ Description updated for <b>${escapeHtml(r.fullName ?? full)}</b>.`;
-    });
+    const description = rest.join(" ");
+    if (description) {
+      return withProvider(ctx, "github", "repos.edit", async (conn) => {
+        const r = await gh.updateRepo(conn, full, { description });
+        return `✅ Description updated for <b>${escapeHtml(r.fullName ?? full)}</b>.`;
+      });
+    }
+    // Empty desc clears it — that deserves a confirmation, not silence.
+    return withProvider(
+      ctx,
+      "github",
+      "repos.edit",
+      async (conn) => {
+        const repo = await gh.getRepo(conn, full);
+        await askConfirmAction(ctx, {
+          kind: "gh.repo_desc_clear",
+          args: { full: repo.fullName },
+          question:
+            `Clear the description of <b>${escapeHtml(repo.fullName)}</b>?` +
+            (repo.description ? `\nCurrent: ${escapeHtml(repo.description)}` : "\nIt has no description right now."),
+          yesLabel: "🧹 Yes, clear it",
+        });
+      },
+      { logActivity: false }
+    );
   }
   if (what === "public" || what === "private") {
-    const key = `vis:${full.replace(/\W/g, "").slice(0, 16)}:${what}`;
-    return askConfirm(
+    return withProvider(
       ctx,
-      key,
-      `Make <b>${escapeHtml(full)}</b> ${what === "public" ? "PUBLIC — anyone on the internet can see it" : "private"}?`,
-      `⚠️ Yes, make it ${what}`,
-      async () => {
-        await withProvider(ctx, "github", "repos.edit", async (conn) => {
-          await gh.updateRepo(conn, full, { private: what === "private" });
-          return `✅ <b>${escapeHtml(full)}</b> is now ${what}.`;
+      "github",
+      "repos.edit",
+      async (conn) => {
+        const repo = await gh.getRepo(conn, full);
+        const currently = repo.private ? "private" : "public";
+        if (currently === what) {
+          await ctx.reply(`<b>${escapeHtml(repo.fullName)}</b> is already ${what}.`, { parse_mode: "HTML" });
+          return;
+        }
+        await askConfirmAction(ctx, {
+          kind: "gh.repo_visibility",
+          args: { full: repo.fullName, visibility: what },
+          question:
+            `Make <b>${escapeHtml(repo.fullName)}</b> ${what === "public" ? "PUBLIC — anyone on the internet can see it" : "private"}? ` +
+            `It is currently ${currently}.`,
+          yesLabel: `⚠️ Yes, make it ${what}`,
         });
-      }
+      },
+      { logActivity: false }
     );
   }
   return ctx.reply("Usage:\n/repo-edit owner/name desc <new description>\n/repo-edit owner/name public|private");
@@ -471,26 +785,156 @@ export async function cmdRepoEdit(ctx: Context, args: string[]) {
 export async function cmdRepoDelete(ctx: Context, args: string[]) {
   const [full] = args;
   if (!full) return ctx.reply("Usage: /repo-delete owner/name");
-  const key = `repodel:${full.replace(/\W/g, "").slice(0, 24)}`;
-  return askConfirm(
+  await withProvider(
     ctx,
-    key,
-    `🚨 PERMANENTLY delete <b>${escapeHtml(full)}</b>?\nThis cannot be undone.`,
-    "🗑 Yes, delete it forever",
-    async () => {
-      await withProvider(ctx, "github", "repos.delete", async (conn) => {
-        await gh.deleteRepo(conn, full);
-        return `🗑 <b>${escapeHtml(full)}</b> has been deleted.`;
+    "github",
+    "repos.delete",
+    async (conn) => {
+      // Resolve the canonical owner/name first; the user must type it back.
+      const repo = await gh.getRepo(conn, full);
+      await askTypeConfirm(ctx, {
+        kind: "gh.repo_delete",
+        args: { full: repo.fullName },
+        expected: repo.fullName,
+        prompt:
+          `🚨 PERMANENTLY delete <b>${escapeHtml(repo.fullName)}</b> (${repo.private ? "private" : "public"}, ⭐ ${repo.stars})?\n` +
+          `This cannot be undone. Note: OAuth connections without the delete_repo scope, and some App installs, can't delete repos — GitHub will refuse if so.`,
       });
-    }
+    },
+    { logActivity: false }
   );
 }
 
+// ── Persisted confirmation handlers ─────────────────────────────────
+
+export function registerGithubConfirmActions() {
+  registerConfirmAction("gh.create_repo", async (ctx, args) => {
+    await createRepoAndReport(ctx, {
+      name: str(args, "name"),
+      isPrivate: args.isPrivate !== false,
+      description: typeof args.description === "string" ? args.description : undefined,
+    });
+  });
+
+  registerConfirmAction("gh.commit", async (ctx, args) => {
+    const full = str(args, "full");
+    const path = str(args, "path");
+    await withProvider(ctx, "github", "files.commit", async (conn) => {
+      const r = await gh.commitFile(conn, full, path, str(args, "content"), str(args, "message"));
+      return (
+        `✅ ${r.created ? "Created" : "Updated"} <code>${escapeHtml(path)}</code> in <b>${escapeHtml(full)}</b>\n` +
+        (r.htmlUrl
+          ? `<a href="${safeHref(r.htmlUrl)}">view commit</a>`
+          : `sha <code>${escapeHtml((r.commitSha ?? "").slice(0, 8))}</code>`)
+      );
+    });
+  });
+
+  registerConfirmAction("gh.pr_close", async (ctx, args) => {
+    const full = str(args, "full");
+    const number = num(args, "number");
+    await withProvider(ctx, "github", "prs.close", async (conn) => {
+      await gh.setPRState(conn, full, number, "closed");
+      return `✅ PR #${number} in <b>${escapeHtml(full)}</b> closed.`;
+    });
+  });
+
+  registerConfirmAction("gh.pr_merge", async (ctx, args) => {
+    const full = str(args, "full");
+    const number = num(args, "number");
+    await withProvider(ctx, "github", "prs.merge", async (conn) => {
+      const r = await gh.mergePR(conn, full, number, "squash");
+      return r.merged
+        ? `✅ PR #${number} in <b>${escapeHtml(full)}</b> merged (${escapeHtml((r.sha ?? "").slice(0, 8))})`
+        : `Couldn't merge PR #${number}: ${escapeHtml(r.message ?? "GitHub refused")}`;
+    });
+  });
+
+  registerConfirmAction("gh.issue_close", async (ctx, args) => {
+    const full = str(args, "full");
+    const number = num(args, "number");
+    await withProvider(ctx, "github", "issues.close", async (conn) => {
+      await gh.setIssueState(conn, full, number, "closed");
+      return `✅ Issue #${number} in <b>${escapeHtml(full)}</b> closed.`;
+    });
+  });
+
+  registerConfirmAction("gh.release", async (ctx, args) => {
+    const full = str(args, "full");
+    const tag = str(args, "tag");
+    await withProvider(ctx, "github", "releases.create", async (conn) => {
+      const r = await gh.createRelease(
+        conn,
+        full,
+        tag,
+        tag,
+        typeof args.notes === "string" && args.notes ? args.notes : undefined
+      );
+      return `✅ Release ${escapeHtml(r.tag)} on <b>${escapeHtml(full)}</b>: <a href="${safeHref(r.url)}">view</a>`;
+    });
+  });
+
+  registerConfirmAction("gh.run_cancel", async (ctx, args) => {
+    const full = str(args, "full");
+    const runId = num(args, "runId");
+    await withProvider(ctx, "github", "runs.cancel", async (conn) => {
+      await gh.cancelRun(conn, full, runId);
+      return `🚫 Run ${runId} in <b>${escapeHtml(full)}</b> is being cancelled.`;
+    });
+  });
+
+  registerConfirmAction("gh.run_rerun", async (ctx, args) => {
+    const full = str(args, "full");
+    const runId = num(args, "runId");
+    await withProvider(ctx, "github", "runs.rerun", async (conn) => {
+      await gh.rerunRun(conn, full, runId);
+      return `🔁 Run ${runId} re-queued. Check /runs ${escapeHtml(full)} shortly.`;
+    });
+  });
+
+  registerConfirmAction("gh.workflow_run", async (ctx, args) => {
+    const full = str(args, "full");
+    const ref = str(args, "ref");
+    await withProvider(ctx, "github", "runs.trigger", async (conn) => {
+      const r = await gh.triggerWorkflow(conn, full, str(args, "dispatchRef"), ref);
+      return `🚀 Workflow <b>${escapeHtml(str(args, "label") || r.workflow)}</b> dispatched on <code>${escapeHtml(r.ref)}</code>.\nCheck /runs ${escapeHtml(full)} in a moment.`;
+    });
+  });
+
+  registerConfirmAction("gh.repo_visibility", async (ctx, args) => {
+    const full = str(args, "full");
+    const visibility = str(args, "visibility") === "public" ? "public" : "private";
+    await withProvider(ctx, "github", "repos.edit", async (conn) => {
+      await gh.updateRepo(conn, full, { private: visibility === "private" });
+      return `✅ <b>${escapeHtml(full)}</b> is now ${visibility}.`;
+    });
+  });
+
+  registerConfirmAction("gh.repo_desc_clear", async (ctx, args) => {
+    const full = str(args, "full");
+    await withProvider(ctx, "github", "repos.edit", async (conn) => {
+      await gh.updateRepo(conn, full, { description: "" });
+      return `✅ Description cleared for <b>${escapeHtml(full)}</b>.`;
+    });
+  });
+
+  // Executed by bot.ts's type-to-confirm pending flow after the user
+  // types the exact owner/name (see askTypeConfirm in shared.ts).
+  registerConfirmAction("gh.repo_delete", async (ctx, args) => {
+    const full = str(args, "full");
+    await withProvider(ctx, "github", "repos.delete", async (conn) => {
+      await gh.deleteRepo(conn, full);
+      return `🗑 <b>${escapeHtml(full)}</b> has been deleted.`;
+    });
+  });
+}
+
 export function register(bot: Telegraf) {
+  registerGithubConfirmActions();
   bot.command("repos", (ctx) => cmdRepos(ctx, argsOf(ctx)));
-  bot.action(/^repos:page:(\d+)$/, (ctx) => cmdRepos(ctx, [String(ctx.match?.[1] ?? "2")]));
+  // Pagination callbacks are handled here, not in bot.ts.
+  bot.action(/^repos:page:(\d+)$/, (ctx) => cmdRepos(ctx, [String(ctx.match?.[1] ?? "1")]));
   const createRepo = (ctx: Context) => cmdCreateRepo(ctx, argsOf(ctx));
-  bot.command("create_repo", createRepo);
   bot.command(["create-repo", "create_repo"], createRepo);
   bot.command("repo", (ctx) => cmdRepo(ctx, argsOf(ctx)));
   bot.command("file", (ctx) => cmdFile(ctx, argsOf(ctx)));
@@ -516,4 +960,3 @@ export function register(bot: Telegraf) {
   bot.command(["repo-delete", "repo_delete"], (ctx) => cmdRepoDelete(ctx, argsOf(ctx)));
 }
 
-export { argsOf };

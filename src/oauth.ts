@@ -114,6 +114,12 @@ export async function exchangeCode(
       const me = await pfetch("https://api.github.com/user", userToken, {
         headers: { Accept: "application/vnd.github+json" },
       });
+      // Both halves are stored: installationId mints installation tokens
+      // for repo-scoped calls; userToken is what user-context endpoints
+      // (/user, /user/repos, star/unstar/fork, search) run as — see
+      // selectGithubTokenSource in providers/github.ts. If the app is
+      // configured with expiring user tokens, this token will eventually
+      // 401 and the user reconnects; no refresh token is stored today.
       return {
         token: JSON.stringify({ installationId, userToken }),
         authType: "app_install",

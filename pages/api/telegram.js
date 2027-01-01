@@ -1,19 +1,20 @@
 /**
  * Vercel serverless entry point for Tandem.
  *
- * POST /api/telegram — Telegram webhook. The secret token header is
+ * POST /api/telegram: Telegram webhook. The secret token header is
  * verified timing-safely before anything is parsed or handled; without
  * a configured secret in production the endpoint fails closed. Forged
  * updates must never reach the bot: from.id in a payload is not identity
  * unless Telegram signed the delivery with our secret.
  *
- * GET /api/telegram — minimal public health. Setup/diagnostics only with
+ * GET /api/telegram: minimal public health. Setup/diagnostics only with
  * the x-tandem-setup-secret header (SETUP_SECRET or CRON_SECRET).
  */
 
 import { createBot, registerCommands } from "../../dist/bot.js";
 import { config as appConfig, productionConfigProblems } from "../../dist/config.js";
-import { setBotUsername } from "../../dist/store.js";
+import { setBotUsername, cleanupExpiredKeys } from "../../dist/store.js";
+import { VERSION } from "../../dist/version.js";
 import { getStorage } from "../../dist/storage.js";
 import { timingSafeEqualStr } from "../../dist/vault.js";
 
@@ -84,6 +85,11 @@ export default async function handler(req, res) {
     }
     try {
       const { bot, info } = await ensureReady();
+      // Opportunistic, bounded TTL cleanup. Authorized setup/health path
+      // only, never per update, and never blocks the response. On
+      // serverless the platform may freeze the instance after responding,
+      // so this is best effort; expiry checks on read stay authoritative.
+      void cleanupExpiredKeys(100).catch(() => {});
       let telegram = null;
       try {
         const wi = await bot.telegram.getWebhookInfo();
@@ -93,7 +99,7 @@ export default async function handler(req, res) {
           last_error_message: wi.last_error_message ?? null,
         };
       } catch { /* diagnostics only */ }
-      return res.status(200).json({ ok: true, service: "Tandem", status: "alive", version: "0.4.1", ...info, telegram });
+      return res.status(200).json({ ok: true, service: "Tandem", status: "alive", version: VERSION, ...info, telegram });
     } catch (err) {
       console.error("Tandem setup error:", err?.name ?? "error");
       return res.status(500).json({ ok: false, service: "Tandem", error: "setup failed; check server logs and production config" });
@@ -123,13 +129,29 @@ export default async function handler(req, res) {
     } catch {
       return res.status(400).json({ ok: false, error: "bad json" });
     }
-    // Dedup Telegram retries: one update_id executes at most once.
+    // Dedup Telegram retries without losing updates: claim the update_id
+    // before handling so concurrent retries cannot both execute, but
+    // release the claim if handling fails. Telegram then retries the
+    // delivery and the update gets another chance instead of being
+    // swallowed as a duplicate. A handler that failed partway may run
+    // again on retry, so side effects before the failure can repeat;
+    // losing the update entirely is the worse failure.
+    // The claim value carries a timestamp so cleanupExpiredKeys can age
+    // old dedup keys out.
+    let dedupKey = null;
     if (update?.update_id != null) {
-      const won = await getStorage().setNx(`tandem:update:${update.update_id}`, "1").catch(() => true);
+      dedupKey = `tandem:update:${update.update_id}`;
+      const claim = JSON.stringify({ createdAt: new Date().toISOString() });
+      const won = await getStorage().setNx(dedupKey, claim).catch(() => true);
       if (!won) return res.status(200).json({ ok: true, duplicate: true });
     }
-    const { bot } = await ensureReady();
-    await bot.handleUpdate(update);
+    try {
+      const { bot } = await ensureReady();
+      await bot.handleUpdate(update);
+    } catch (err) {
+      if (dedupKey) await getStorage().del(dedupKey).catch(() => {});
+      throw err;
+    }
     return res.status(200).json({ ok: true });
   } catch (err) {
     console.error("Tandem update error:", err?.name ?? "error");

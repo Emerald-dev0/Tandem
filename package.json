@@ -14,7 +14,7 @@
     "build:bot": "tsc -p tsconfig.build.json",
     "build:web": "next build",
     "typecheck": "tsc -p tsconfig.build.json --noEmit && tsc -p tsconfig.json --noEmit",
-    "test": "tsc -p tsconfig.build.json && node --test tests/security.test.mjs",
+    "test": "tsc -p tsconfig.build.json && node --test \"tests/*.test.mjs\"",
     "simulate": "tsc -p tsconfig.build.json && env -i PATH=\"$PATH\" HOME=\"$HOME\" node scripts/simulate.mjs"
   },
   "dependencies": {

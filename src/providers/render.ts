@@ -9,11 +9,21 @@ import type { ValidationResult } from "./index.js";
 
 const API = "https://api.render.com/v1";
 
+/** Owners list shape varies: [{owner:{...}}] or {owners:[...]}. Normalise. */
+function ownerRows(data: any): any[] {
+  const rows = Array.isArray(data) ? data : (data?.owners ?? []);
+  return (rows as any[]).map((entry) => entry?.owner ?? entry).filter(Boolean);
+}
+
 export async function validateRender(token: string): Promise<ValidationResult> {
   try {
     const data = await pfetch(`${API}/owners`, token);
-    const owners = data?.owners ?? data ?? [];
-    const owner = owners?.[0]?.owner ?? owners?.[0] ?? {};
+    const owner = ownerRows(data)[0];
+    if (!owner?.id)
+      return {
+        ok: false,
+        error: "Render accepted the key but returned no owner/workspace for it, so Tandem can't act on it. Check the key's workspace.",
+      };
     return { ok: true, identity: owner.email ?? owner.name ?? "your Render account" };
   } catch (err) {
     if (err instanceof ProviderError && err.status === 401)
@@ -29,6 +39,10 @@ export interface ServiceSummary {
   status?: string;
   url?: string;
   repo?: string;
+  branch?: string;
+  plan?: string;
+  env?: string;
+  region?: string;
 }
 
 function mapService(s: any): ServiceSummary {
@@ -39,11 +53,15 @@ function mapService(s: any): ServiceSummary {
     status: s.serviceDetails?.status ?? s.status ?? undefined,
     url: s.serviceDetails?.url ?? s.url ?? undefined,
     repo: s.repo ?? undefined,
+    branch: s.branch ?? undefined,
+    plan: s.serviceDetails?.plan ?? undefined,
+    env: s.serviceDetails?.env ?? undefined,
+    region: s.serviceDetails?.region ?? undefined,
   };
 }
 
-export async function listServices(token: string): Promise<ServiceSummary[]> {
-  const data = await pfetch(`${API}/services?limit=15`, token);
+export async function listServices(token: string, limit = 50): Promise<ServiceSummary[]> {
+  const data = await pfetch(`${API}/services?limit=${limit}`, token);
   const rows = Array.isArray(data) ? data : (data.services ?? []);
   return rows.map((entry: any) => mapService(entry.service ?? entry));
 }
@@ -66,8 +84,7 @@ export async function createService(
   let ownerId = opts.ownerId;
   if (!ownerId) {
     const data = await pfetch(`${API}/owners`, token);
-    const owners = data?.owners ?? [];
-    ownerId = owners?.[0]?.owner?.id ?? owners?.[0]?.id;
+    ownerId = ownerRows(data)[0]?.id;
     if (!ownerId) throw new ProviderError("Couldn't determine your Render owner id.");
   }
   const data = await pfetch(`${API}/services`, token, {
@@ -79,6 +96,7 @@ export async function createService(
       repo: opts.repo,
       branch: opts.branch ?? "main",
       autoDeploy: "yes",
+      // starter is a PAID plan — callers must warn before confirming.
       serviceDetails: { env: "node", plan: "starter" },
     },
   });

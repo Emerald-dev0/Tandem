@@ -8,9 +8,13 @@ import {
   getOrCreateUser,
   getConnection,
   logActivity,
+  saveConfirmation,
+  consumeConfirmation,
+  setPending,
   type TandemUser,
   type AuthType,
 } from "../store.js";
+import { encrypt, decrypt } from "../vault.js";
 import { ProviderError } from "../providers/http.js";
 import { providerDef } from "../providers/index.js";
 import { checkLimit } from "../ratelimit.js";
@@ -22,6 +26,82 @@ export function escapeHtml(s: string): string {
     .replace(/</g, "&lt;")
     .replace(/>/g, "&gt;")
     .replace(/"/g, "&quot;");
+}
+
+/**
+ * Split command arguments honouring single/double quotes, so values with
+ * spaces (TXT records, labels, descriptions) survive:
+ *   /dns-add example.com TXT @ "v=spf1 include:x ~all"
+ */
+export function parseArgs(text: string): string[] {
+  const out: string[] = [];
+  let current = "";
+  let quote: string | null = null;
+  let started = false;
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i];
+    if (quote) {
+      if (ch === "\\" && i + 1 < text.length) current += text[++i];
+      else if (ch === quote) quote = null;
+      else current += ch;
+    } else if (ch === '"' || ch === "'") {
+      quote = ch;
+      started = true;
+    } else if (/\s/.test(ch)) {
+      if (started || current) { out.push(current); current = ""; started = false; }
+    } else {
+      current += ch;
+      started = true;
+    }
+  }
+  if (started || current) out.push(current);
+  return out;
+}
+
+/**
+ * Chunk Telegram HTML without ever slicing inside a tag or entity.
+ * Open tags are closed at a chunk boundary and reopened in the next.
+ */
+export function chunkHtml(text: string, limit = 3900): string[] {
+  if (text.length <= limit) return [text];
+  const tokens = text.split(/(<[^>]+>|&[a-zA-Z#0-9]+;)/g).filter(Boolean);
+  const chunks: string[] = [];
+  let current = "";
+  const open: string[] = [];
+  const closing = () => [...open].reverse().map((t) => `</${t}>`).join("");
+  const reopening = () => open.map((t) => `<${t}>`).join("");
+  const flush = () => {
+    if (!current) return;
+    chunks.push(current + closing());
+    current = reopening();
+  };
+  for (const token of tokens) {
+    const tag = token.match(/^<\/?([a-zA-Z][a-zA-Z0-9]*)/);
+    if (tag) {
+      const name = tag[1].toLowerCase();
+      if (token.startsWith("</")) {
+        const i = open.lastIndexOf(name);
+        if (i >= 0) open.splice(i, 1);
+      } else if (!token.endsWith("/>") && name !== "br") open.push(name);
+      if (current.length + token.length + closing().length > limit) flush();
+      current += token;
+      continue;
+    }
+    // Text token: split on whitespace boundaries when it alone is too long.
+    let rest = token;
+    while (rest) {
+      const room = limit - current.length - closing().length;
+      if (rest.length <= room) { current += rest; rest = ""; break; }
+      let cut = rest.lastIndexOf("\n", room);
+      if (cut < room * 0.5) cut = rest.lastIndexOf(" ", room);
+      if (cut <= 0) cut = Math.max(room, 1);
+      current += rest.slice(0, cut);
+      rest = rest.slice(cut).replace(/^\n/, "");
+      flush();
+    }
+  }
+  if (current && current !== reopening()) chunks.push(current + closing());
+  return chunks.filter((c) => c.replace(/<[^>]+>/g, "").trim().length > 0);
 }
 
 /** Only https URLs may land in href attributes. */
@@ -109,15 +189,7 @@ export async function withProvider(
     if (opts.logActivity !== false)
       await logActivity(user.telegramUserId, provider, action).catch(() => {});
     const replyChunked = async (text: string, extra?: Record<string, unknown>) => {
-      const chunks: string[] = [];
-      let current = "";
-      for (const line of text.split("\n")) {
-        if (current && current.length + line.length + 1 > 3900) {
-          chunks.push(current);
-          current = line.slice(0, 3900);
-        } else current = current ? `${current}\n${line}` : line;
-      }
-      if (current) chunks.push(current);
+      const chunks = chunkHtml(text);
       for (let i = 0; i < chunks.length; i++) {
         await ctx.reply(chunks[i], {
           parse_mode: "HTML",
@@ -181,7 +253,90 @@ export function askConfirm(ctx: Context, key: string, question: string, yesLabel
   });
 }
 
+// ── Persisted confirmations ─────────────────────────────────────────
+// Serializable action descriptors stored in the DB (args encrypted), so a
+// Confirm tap works on any serverless instance. Handlers register by kind
+// at bot startup; askConfirmAction is the preferred API for new code.
+
+export type ConfirmActionHandler = (ctx: Context, args: Record<string, unknown>) => Promise<void>;
+const confirmActions = new Map<string, ConfirmActionHandler>();
+
+export function registerConfirmAction(kind: string, handler: ConfirmActionHandler): void {
+  confirmActions.set(kind, handler);
+}
+
+export async function askConfirmAction(
+  ctx: Context,
+  opts: { kind: string; args: Record<string, unknown>; question: string; yesLabel: string }
+) {
+  const ownerId = ctx.from?.id ?? 0;
+  const limit = checkLimit(ownerId, "destructive");
+  if (!limit.ok) {
+    return ctx.reply(`⏳ Too many destructive actions — try again in ${limit.retryAfterSec}s.`);
+  }
+  const id = randomHex(12);
+  await saveConfirmation(id, {
+    kind: opts.kind,
+    argsEnc: encrypt(JSON.stringify(opts.args), `${ownerId}:confirm`),
+    ownerId,
+    chatId: ctx.chat?.id ?? 0,
+    expiresAt: Date.now() + 10 * 60 * 1000,
+  });
+  return ctx.reply(`⚠️ ${opts.question}\n\n<i>This confirmation expires in 10 minutes.</i>`, {
+    parse_mode: "HTML",
+    reply_markup: Markup.inlineKeyboard([
+      [Markup.button.callback(opts.yesLabel, `confirm:${id}`)],
+      [Markup.button.callback("🚫 Cancel", "flow:cancel")],
+    ]).reply_markup,
+  });
+}
+
+/**
+ * Type-to-confirm for the most destructive actions (repo/project delete).
+ * Sets a visible pending flow; bot.ts executes the descriptor only when
+ * the user types the exact expected text.
+ */
+export async function askTypeConfirm(
+  ctx: Context,
+  opts: { kind: string; args: Record<string, unknown>; expected: string; prompt: string }
+) {
+  const ownerId = ctx.from?.id ?? 0;
+  const limit = checkLimit(ownerId, "destructive");
+  if (!limit.ok) {
+    return ctx.reply(`⏳ Too many destructive actions — try again in ${limit.retryAfterSec}s.`);
+  }
+  await setPending(ownerId, {
+    kind: "typeconfirm",
+    startedAt: new Date().toISOString(),
+    data: { actionKind: opts.kind, args: opts.args, expected: opts.expected },
+  });
+  return ctx.reply(
+    `⚠️ ${opts.prompt}\n\nType <code>${escapeHtml(opts.expected)}</code> exactly to confirm, or /cancel. ` +
+      `This expires in 10 minutes.`,
+    { parse_mode: "HTML" }
+  );
+}
+
+export async function runConfirmAction(kind: string, ctx: Context, args: Record<string, unknown>): Promise<boolean> {
+  const handler = confirmActions.get(kind);
+  if (!handler) return false;
+  await handler(ctx, args);
+  return true;
+}
+
 export async function runConfirm(key: string, ctx: Context): Promise<boolean> {
+  // Persisted descriptor first (works across instances).
+  const stored = await consumeConfirmation(key).catch(() => null);
+  if (stored) {
+    if (stored.ownerId !== (ctx.from?.id ?? -1) || stored.chatId !== (ctx.chat?.id ?? -1)) return false;
+    let args: Record<string, unknown>;
+    try {
+      args = JSON.parse(decrypt(stored.argsEnc, `${stored.ownerId}:confirm`)) as Record<string, unknown>;
+    } catch {
+      return false;
+    }
+    return runConfirmAction(stored.kind, ctx, args);
+  }
   const entry = confirmRegistry.get(key);
   if (!entry) return false;
   // Only the requesting user, in the same chat, may confirm.
